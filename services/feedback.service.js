@@ -7,10 +7,15 @@ const storage = require("../utils/feedbackStorage.util");
 // Support tickets. Anyone signed in can report; the platform team (super admins) triages. Everything that is not the
 // ticket row itself (the automatic reply, notifications, the Asana task, transcription) is best-effort and never blocks it.
 
-const STATUSES = ["pending", "in_review", "approved", "rejected", "resolved"];
+const STATUSES = ["pending", "in_review", "in_progress", "approved", "rejected", "resolved"];
+const PRIORITIES = ["low", "medium", "high"];
+// Days a ticket may stay open, by priority. Used for the default due date and when the priority changes.
+const SLA_DAYS = { low: 14, medium: 7, high: 3 };
+// Rejected and resolved tickets are finished: never overdue.
+const OVERDUE_SQL = `(f.due_at IS NOT NULL AND f.due_at < NOW() AND f.status NOT IN ('rejected','resolved'))`;
 const PAGE_SIZE = 25;
 const AUTO_REPLY = (n) => `Thanks for reaching out. We have received your ticket #${n} and we are working on it. We will reply here as soon as we have an update.`;
-const STATUS_NOTE = { pending: "is waiting for the team", in_review: "is being reviewed", approved: "was approved", rejected: "was not accepted", resolved: "was resolved" };
+const STATUS_NOTE = { pending: "is waiting for the team", in_review: "is being reviewed", in_progress: "is being worked on", approved: "was approved", rejected: "was not accepted", resolved: "was resolved" };
 
 function httpError(message, statusCode, code) {
   return Object.assign(new Error(message), { statusCode, ...(code ? { code } : {}) });
@@ -43,6 +48,10 @@ function serialize(row, { staff = false } = {}) {
     out.asanaTaskError = row.asana_task_error;
     out.reporter = { id: row.user_id, name: nameOf({ first_name: row.first_name, last_name: row.last_name, email: row.email }), email: row.email || null };
     if (row.workspace_name) out.workspaceName = row.workspace_name;
+    out.priority = row.priority || "medium";
+    out.dueAt = row.due_at || null;
+    out.overdue = row.is_overdue ?? (Boolean(row.due_at) && new Date(row.due_at) < new Date() && !["rejected", "resolved"].includes(row.status));
+    out.assignee = row.assignee_id ? { id: row.assignee_id, name: nameOf({ first_name: row.assignee_first_name, last_name: row.assignee_last_name, email: row.assignee_email }), email: row.assignee_email || null } : null;
   }
   return out;
 }
@@ -59,8 +68,9 @@ const UNREAD_SQL = `(
 async function loadTicket(id, actor) {
   if (!/^[0-9a-f-]{36}$/i.test(String(id))) throw notFound();
   const { rows } = await db.query(
-    `SELECT f.*, u.first_name, u.last_name, u.email, w.name AS workspace_name
-     FROM feedback f JOIN users u ON u.id = f.user_id LEFT JOIN workspaces w ON w.id = f.workspace_id
+    `SELECT f.*, u.first_name, u.last_name, u.email, w.name AS workspace_name, ${OVERDUE_SQL} AS is_overdue,
+            a.first_name AS assignee_first_name, a.last_name AS assignee_last_name, a.email AS assignee_email
+     FROM feedback f JOIN users u ON u.id = f.user_id LEFT JOIN workspaces w ON w.id = f.workspace_id LEFT JOIN users a ON a.id = f.assignee_id
      WHERE f.id = $1`,
     [id],
   );
@@ -117,8 +127,9 @@ async function create(actor, input) {
   const pageUrl = typeof input.pageUrl === "string" ? input.pageUrl.slice(0, 1000) : null;
 
   const { rows } = await db.query(
-    `INSERT INTO feedback (user_id, workspace_id, issue_name, description, page_url, duration_seconds) VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
-    [actor.id, actor.workspaceId || null, issueName, description, pageUrl, duration],
+    `INSERT INTO feedback (user_id, workspace_id, issue_name, description, page_url, duration_seconds, due_at)
+     VALUES ($1,$2,$3,$4,$5,$6, NOW() + make_interval(days => $7::int)) RETURNING *`,
+    [actor.id, actor.workspaceId || null, issueName, description, pageUrl, duration, SLA_DAYS.medium],
   );
   const ticket = rows[0];
 
@@ -162,40 +173,106 @@ async function newForStaff(actor, since) {
   return { count: rows[0].count };
 }
 
-async function inbox(query = {}) {
+async function inbox(query = {}, actor = {}) {
   const status = STATUSES.includes(query.status) ? query.status : null;
+  const priority = PRIORITIES.includes(query.priority) ? query.priority : null;
+  const overdue = query.overdue === "1" || query.overdue === "true";
+  const assignee = String(query.assignee || "").trim();
   const page = Math.max(1, Number.parseInt(query.page, 10) || 1);
   const search = String(query.search || "").trim();
   const where = [];
   const params = [];
-  if (status) { params.push(status); where.push(`f.status = $${params.length}`); }
+  const add = (v) => { params.push(v); return `$${params.length}`; };
+  if (status) where.push(`f.status = ${add(status)}`);
+  if (priority) where.push(`f.priority = ${add(priority)}`);
+  if (assignee === "unassigned") where.push(`f.assignee_id IS NULL`);
+  else if (assignee === "me") where.push(`f.assignee_id = ${add(actor.id)}`);
+  else if (/^\d+$/.test(assignee)) where.push(`f.assignee_id = ${add(Number(assignee))}`);
+  if (overdue) where.push(OVERDUE_SQL);
   if (search) {
-    params.push(`%${search.replace(/[%_\\]/g, "\\$&")}%`);
-    const p = `$${params.length}`;
+    const p = add(`%${search.replace(/[%_\\]/g, "\\$&")}%`);
     where.push(`(f.issue_name ILIKE ${p} OR f.description ILIKE ${p} OR u.email ILIKE ${p} OR (COALESCE(u.first_name,'') || ' ' || COALESCE(u.last_name,'')) ILIKE ${p})`);
   }
   const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
-  const base = `FROM feedback f JOIN users u ON u.id = f.user_id LEFT JOIN workspaces w ON w.id = f.workspace_id`;
+  const base = `FROM feedback f JOIN users u ON u.id = f.user_id LEFT JOIN workspaces w ON w.id = f.workspace_id LEFT JOIN users a ON a.id = f.assignee_id`;
+  const open = `f.status NOT IN ('rejected','resolved')`;
 
-  const [items, total, counts] = await Promise.all([
+  const [items, total, counts, summary] = await Promise.all([
+    // Overdue first, then by priority, then newest.
     db.query(
-      `SELECT f.*, u.first_name, u.last_name, u.email, w.name AS workspace_name, (SELECT COUNT(*)::int FROM feedback_replies r WHERE r.feedback_id = f.id) AS reply_count
-       ${base} ${clause} ORDER BY f.created_at DESC LIMIT ${PAGE_SIZE} OFFSET ${(page - 1) * PAGE_SIZE}`,
+      `SELECT f.*, u.first_name, u.last_name, u.email, w.name AS workspace_name, ${OVERDUE_SQL} AS is_overdue,
+              a.first_name AS assignee_first_name, a.last_name AS assignee_last_name, a.email AS assignee_email,
+              (SELECT COUNT(*)::int FROM feedback_replies r WHERE r.feedback_id = f.id) AS reply_count
+       ${base} ${clause}
+       ORDER BY ${OVERDUE_SQL} DESC, CASE f.priority WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END, f.created_at DESC
+       LIMIT ${PAGE_SIZE} OFFSET ${(page - 1) * PAGE_SIZE}`,
       params,
     ),
     db.query(`SELECT COUNT(*)::int AS count ${base} ${clause}`, params),
     db.query(`SELECT status, COUNT(*)::int AS count FROM feedback GROUP BY status`),
+    db.query(
+      `SELECT COUNT(*) FILTER (WHERE ${OVERDUE_SQL})::int AS overdue,
+              COUNT(*) FILTER (WHERE f.status = 'in_progress')::int AS in_progress,
+              COUNT(*) FILTER (WHERE f.assignee_id IS NULL AND ${open})::int AS unassigned,
+              COUNT(*) FILTER (WHERE f.assignee_id = $1 AND ${open})::int AS assigned_to_me
+       FROM feedback f`,
+      [actor.id || 0],
+    ),
   ]);
   const byStatus = Object.fromEntries(STATUSES.map((s) => [s, 0]));
   let all = 0;
   for (const r of counts.rows) { if (r.status in byStatus) byStatus[r.status] = r.count; all += r.count; }
+  const sm = summary.rows[0];
   return {
     items: items.rows.map((r) => ({ ...serialize(r, { staff: true }), replyCount: r.reply_count })),
     total: total.rows[0].count,
     page,
     pageSize: PAGE_SIZE,
     counts: { all, ...byStatus },
+    summary: { overdue: sm.overdue, inProgress: sm.in_progress, unassigned: sm.unassigned, assignedToMe: sm.assigned_to_me },
   };
+}
+
+// The people a ticket can be assigned to: the platform team.
+async function assignees() {
+  const { rows } = await db.query(
+    `SELECT id, first_name, last_name, email FROM users WHERE is_super_admin = TRUE AND COALESCE(is_deleted, FALSE) = FALSE ORDER BY first_name, email`,
+  );
+  return { members: rows.map((u) => ({ id: u.id, name: nameOf(u), email: u.email || null })) };
+}
+
+// Priority, assignee (user id, or null to clear) and due date (ISO, or null to clear). Changing the priority without a date
+// recomputes the due date from when the ticket was opened.
+async function setTriage(actor, id, input = {}) {
+  const { priority, assigneeId, dueAt } = input;
+  if (priority === undefined && assigneeId === undefined && dueAt === undefined) throw httpError("Nothing to change.", 400);
+  if (priority !== undefined && !PRIORITIES.includes(priority)) throw httpError("That priority is not valid.", 400);
+  if (dueAt !== undefined && dueAt !== null && Number.isNaN(Date.parse(dueAt))) throw httpError("That due date is not valid.", 400);
+  const { row } = await loadTicket(id, actor);
+
+  const sets = [];
+  const params = [id];
+  const add = (v) => { params.push(v); return `$${params.length}`; };
+  let newAssignee = null;
+  if (priority !== undefined) sets.push(`priority = ${add(priority)}`);
+  if (assigneeId !== undefined) {
+    if (assigneeId === null) sets.push(`assignee_id = NULL`);
+    else {
+      const { rows } = await db.query(`SELECT id FROM users WHERE id = $1 AND is_super_admin = TRUE AND COALESCE(is_deleted, FALSE) = FALSE`, [Number(assigneeId) || 0]);
+      if (!rows[0]) throw httpError("That person is not on the support team.", 400);
+      newAssignee = rows[0].id;
+      sets.push(`assignee_id = ${add(newAssignee)}`);
+    }
+  }
+  if (dueAt !== undefined) sets.push(`due_at = ${add(dueAt === null ? null : new Date(dueAt).toISOString())}`);
+  else if (priority !== undefined) sets.push(`due_at = created_at + make_interval(days => ${add(SLA_DAYS[priority])}::int)`);
+  await db.query(`UPDATE feedback SET ${sets.join(", ")} WHERE id = $1`, params);
+
+  if (newAssignee && newAssignee !== row.assignee_id && newAssignee !== actor.id) {
+    realtime.emitToUser(newAssignee, "ticket:assigned", { id: row.id, ticketNumber: Number(row.ticket_number), title: `Ticket #${row.ticket_number} was assigned to you`, from: nameOf(actor) });
+  }
+  const fresh = await loadTicket(id, actor);
+  return { feedback: serialize(fresh.row, { staff: true }) };
 }
 
 async function thread(actor, id) {
@@ -390,6 +467,6 @@ async function createAsanaTask(actor, id) {
 }
 
 module.exports = {
-  STATUSES, create, publicConfig, listMine, unreadCount, newForStaff, inbox, thread, addReply, setStatus,
+  STATUSES, create, assignees, setTriage, publicConfig, listMine, unreadCount, newForStaff, inbox, thread, addReply, setStatus,
   saveRecording, saveTranscript, transcribeOnly, recordingUrl, createAsanaTask,
 };
