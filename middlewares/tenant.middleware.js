@@ -39,6 +39,11 @@ const guard = (allowEnded) => async (req, res, next) => {
       return res.status(403).json({ success: false, code: 'TRIAL_ENDED', message: 'Your trial has ended. Contact support to continue.' });
     }
 
+    // A super admin's token can read any workspace via X-View-As-Workspace, but never change one.
+    if (bearer && ctx.isSuperAdmin && !['GET', 'HEAD'].includes(req.method)) {
+      return res.status(403).json({ success: false, message: 'Super admin API tokens are read-only.' });
+    }
+
     req.user = { id: decoded.userId, isSuperAdmin: ctx.isSuperAdmin };
     req.workspace = ctx.workspace;
     req.workspaceId = ctx.workspace.id;

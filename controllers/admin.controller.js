@@ -26,7 +26,20 @@ const handle = (fallback, status, message, fn) => async (req, res) => {
   }
 };
 
+// Every workspace with its campaigns and their numbers (contacted, replies, positive replies, calls booked), for
+// external dashboards using a super admin API token. Paginated by workspace; campaigns per workspace capped at 100.
+const integrationCampaigns = handle("We couldn't load campaigns. Please try again.", 200, null, async (req) => {
+  const campaignInsights = require("../services/campaignInsights.service");
+  const { items, total, page, limit } = await adminService.listWorkspaces({ search: req.query.search, status: req.query.status, page: req.query.page, limit: req.query.limit });
+  const workspaces = await Promise.all(items.map(async (w) => {
+    const { summary, items: campaigns } = await campaignInsights.overview(w.id, { range: req.query.range || "all", status: req.query.campaignStatus || "", limit: 100 });
+    return { id: w.id, name: w.name, slug: w.slug, status: w.status, summary, campaigns };
+  }));
+  return { workspaces, total, page, limit };
+});
+
 module.exports = {
+  integrationCampaigns,
   listWorkspaces: handle("We couldn't load workspaces. Please try again.", 200, null, (req) => adminService.listWorkspaces(req.query)),
   createWorkspace: handle("We couldn't create the workspace. Please try again.", 201, "Workspace created", (req) => adminService.createWorkspace(req.body || {})),
   getWorkspace: handle("We couldn't load this workspace. Please try again.", 200, null, (req) => adminService.getWorkspace(req.params.id)),

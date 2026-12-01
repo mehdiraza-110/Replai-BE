@@ -3,6 +3,7 @@ const router = express.Router();
 const admin = require('../../controllers/admin.controller');
 
 // Mounted behind SuperAdminGuard (platform level, no workspace needed).
+router.get('/integration/campaigns', admin.integrationCampaigns);
 router.get('/workspaces', admin.listWorkspaces);
 router.post('/workspaces', admin.createWorkspace);
 router.get('/workspaces/:id', admin.getWorkspace);
