@@ -352,6 +352,17 @@ class UserController {
     res.status(200).json({ success: true, message: 'Signed out successfully' });
   }
 
+  // The signed-in user finished or left the welcome tutorial, so it stops opening by itself
+  async markTutorialSeen(req, res) {
+    try {
+      await userService.markTutorialSeen(req.user.id);
+      res.status(200).json({ success: true, message: 'Tutorial marked as seen', data: { tutorial_seen: true } });
+    } catch (error) {
+      console.error('Error marking tutorial as seen:', error);
+      res.status(500).json({ success: false, message: 'We could not save that right now. Please try again.' });
+    }
+  }
+
   // Current session user, fresh from the DB, in the same shape login returns (needs a valid token only)
   async me(req, res) {
     try {

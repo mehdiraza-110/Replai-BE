@@ -15,6 +15,8 @@ router.post('/login/resend-otp', userController.resendLoginOtp.bind(userControll
 // Sign out (clears the cookie; works even with an expired/missing token) and current session user
 router.post('/logout', userController.logout.bind(userController));
 router.get('/me', SessionGuard, userController.me.bind(userController));
+// Welcome tutorial: recorded once the person finishes or leaves it, so it does not open by itself again
+router.post('/tutorial/seen', SessionGuard, userController.markTutorialSeen.bind(userController));
 
 // Password reset (public). Registered before the "/:id" routes.
 router.post('/forgot-password', userController.forgotPassword.bind(userController));
