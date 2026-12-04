@@ -86,11 +86,22 @@ class UserService {
     return result.rows;
   }
   
+  // The session user carries `tutorial_seen` (a plain boolean) instead of the raw timestamp.
+  withTutorialFlag(row) {
+    const { tutorial_seen_at, ...rest } = row;
+    return { ...rest, tutorial_seen: Boolean(tutorial_seen_at) };
+  }
+
+  // The user finished or left the welcome tutorial; it will not open by itself again. Only the first time counts.
+  async markTutorialSeen(userId) {
+    await db.query('UPDATE users SET tutorial_seen_at = COALESCE(tutorial_seen_at, NOW()) WHERE id = $1', [userId]);
+  }
+
   // Get user by ID
   async getUserById(userId) {
     const result = await db.query(
-      `SELECT u.id, u.first_name, u.last_name, u.email, u.phone, u.profile_image, 
-              u.is_verified, u.is_admin_user, u.created_at, u.updated_at,
+      `SELECT u.id, u.first_name, u.last_name, u.email, u.phone, u.profile_image,
+              u.is_verified, u.is_admin_user, u.created_at, u.updated_at, u.tutorial_seen_at,
               COALESCE(
                 json_agg(
                   json_build_object('id', r.id, 'name', r.name)
@@ -109,14 +120,14 @@ class UserService {
       return null;
     }
     
-    return result.rows[0];
+    return this.withTutorialFlag(result.rows[0]);
   }
   
   // Get user by email
   async getUserByEmail(email) {
     const result = await db.query(
       `SELECT u.id, u.first_name, u.last_name, u.email, u.phone, u.password_hash, 
-              u.profile_image, u.is_verified, u.is_admin_user, u.created_at, u.updated_at,
+              u.profile_image, u.is_verified, u.is_admin_user, u.created_at, u.updated_at, u.tutorial_seen_at,
               COALESCE(
                 json_agg(
                   json_build_object('id', r.id, 'name', r.name)
@@ -135,7 +146,7 @@ class UserService {
       return null;
     }
     
-    return result.rows[0];
+    return this.withTutorialFlag(result.rows[0]);
   }
   
   // Update user
