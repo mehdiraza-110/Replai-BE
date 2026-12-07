@@ -159,6 +159,79 @@ class GhlService {
   }
 
   /**
+   * Best-effort upsert of a single lead as a GHL contact. Never throws.
+   */
+  async syncContact({ workspaceId, lead, integration: preloaded }) {
+    const startedAt = Date.now();
+    const email = cleanString(lead?.email);
+
+    if (!email) return { synced: false, reason: "missing_lead_email" };
+    if (!workspaceId) return { synced: false, reason: "missing_workspace" };
+
+    const integration = preloaded || (await getActiveIntegration(workspaceId));
+    if (!integration || integration.connection_status !== "Connected") {
+      return { synced: false, reason: "not_connected" };
+    }
+
+    try {
+      const apiKey = decrypt(integration);
+      const contact = await ghlRequest("/contacts/upsert", apiKey, {
+        method: "POST",
+        body: {
+          locationId: integration.location_id,
+          email,
+          firstName: cleanString(lead.first_name),
+          lastName: cleanString(lead.last_name),
+          name: cleanString(lead.full_name) || email,
+          phone: cleanString(lead.phone),
+          companyName: cleanString(lead.company),
+          source: "SendVybe",
+          tags: Array.isArray(lead.tags) && lead.tags.length ? lead.tags : ["sendvybe"],
+        },
+      });
+      const contactId = contact?.contact?.id || contact?.id || null;
+
+      await db.query(
+        `UPDATE ghl_integrations
+         SET synced_leads = synced_leads + 1, last_api_request = NOW(), last_sync_at = NOW(), last_error = NULL, updated_at = NOW()
+         WHERE id = $1 AND workspace_id = $2`,
+        [integration.id, workspaceId]
+      );
+      await eventLogService.record({
+        eventType: "ghl.contact.synced",
+        source: "ghl",
+        appWorkspaceId: workspaceId,
+        status: "Success",
+        workspaceId: integration.location_id,
+        workspaceName: integration.location_name,
+        leadEmail: email,
+        durationMs: Date.now() - startedAt,
+        metadata: { contactId },
+      });
+
+      return { synced: true, contactId };
+    } catch (error) {
+      // A bad individual lead (e.g. 422) must not flip the whole connection to Error; only auth failures do.
+      if (error.statusCode === 401 || error.statusCode === 403) {
+        await markIntegrationFailure(integration.id, error.message, workspaceId);
+      }
+      await eventLogService.record({
+        eventType: "ghl.contact.sync_failed",
+        source: "ghl",
+        appWorkspaceId: workspaceId,
+        status: "Failed",
+        workspaceId: integration.location_id,
+        workspaceName: integration.location_name,
+        leadEmail: email,
+        durationMs: Date.now() - startedAt,
+        errorMessage: error.message,
+      }).catch(() => {});
+
+      return { synced: false, reason: "request_failed", error: error.message };
+    }
+  }
+
+  /**
    * Best-effort push of a lead's reply into GHL Conversations, once an AI agent's
    * reply has actually gone out (either auto-sent, or approved by a human reviewer).
    * Never throws — a misconfigured or unreachable GHL connection should not block
