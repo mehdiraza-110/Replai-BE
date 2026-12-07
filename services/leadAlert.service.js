@@ -91,6 +91,19 @@ async function notifyPositiveLead(p) {
     if (!workspaceId || !p.leadKey) return { notified: false, reason: "missing_ids" };
     if (!(await claim(workspaceId, p.leadKey))) return { notified: false, reason: "already_notified" };
 
+    // Only positive/interested leads go to GHL. claim() above makes this fire once per lead, for both the
+    // native SDR classifier and the PlusVibe webhook. Fire-and-forget: syncContact never throws.
+    require("./ghl.service")
+      .syncContact({
+        workspaceId,
+        lead: {
+          email: p.leadEmail,
+          full_name: p.leadName,
+          tags: ["sendvybe", "positive-lead"],
+        },
+      })
+      .catch(() => {});
+
     const ws = await db.query(`SELECT name FROM workspaces WHERE id = $1`, [workspaceId]);
     const workspaceName = ws.rows[0]?.name || `Workspace ${workspaceId}`;
     const who = p.leadName && p.leadName !== p.leadEmail ? `${p.leadName} (${p.leadEmail})` : p.leadEmail;
