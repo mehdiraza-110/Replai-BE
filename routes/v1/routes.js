@@ -103,6 +103,7 @@ router.use('/orders', TenantGuard, coldMailer, orderRoutes);
 const { TicketUser, StaffOnly } = require('../../middlewares/ticketUser.middleware');
 router.use('/feedback', TicketUser, require('./feedback.routes'));
 router.use('/asana', TicketUser, StaffOnly, require('./asana.routes'));
+router.use('/support-agent', TicketUser, require('./supportAgent.routes'));
 
 // Platform administration: super admin only, no workspace needed
 router.use('/admin', require('../../middlewares/superAdmin.middleware'), adminRoutes);
