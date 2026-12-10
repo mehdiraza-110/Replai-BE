@@ -15,15 +15,21 @@ const bad = (message, statusCode = 400) => Object.assign(new Error(message), { s
 const THREADS_CTE = `
   WITH latest AS (
     SELECT DISTINCT ON (m.mailbox_id, m.thread_id)
-      m.id, m.mailbox_id, m.thread_id, m.direction, m.campaign_id, m.campaign_lead_id, m.from_address, m.to_address,
+      m.id, m.mailbox_id, m.thread_id, m.direction, tc.campaign_id, tc.campaign_lead_id, m.from_address, m.to_address,
       m.subject, m.body_text, m.created_at, m.workspace_id,
       mb.email AS mailbox_email, mb.display_name AS mailbox_display_name,
       c.name AS campaign_name,
       cl.full_name AS lead_name, cl.first_name AS lead_first_name, cl.company AS lead_company
     FROM messages m
     JOIN mailboxes mb ON mb.id = m.mailbox_id AND mb.workspace_id = m.workspace_id
-    LEFT JOIN campaigns c ON c.id = m.campaign_id AND c.workspace_id = m.workspace_id
-    LEFT JOIN campaign_leads cl ON cl.id = m.campaign_lead_id AND cl.workspace_id = m.workspace_id
+    -- A prospect's reply often carries no campaign of its own; the thread belongs to the campaign that emailed them.
+    LEFT JOIN LATERAL (
+      SELECT x.campaign_id, x.campaign_lead_id FROM messages x
+      WHERE x.workspace_id = m.workspace_id AND x.mailbox_id = m.mailbox_id AND x.thread_id = m.thread_id AND x.campaign_id IS NOT NULL
+      ORDER BY x.created_at DESC, x.id DESC LIMIT 1
+    ) tc ON TRUE
+    LEFT JOIN campaigns c ON c.id = tc.campaign_id AND c.workspace_id = m.workspace_id
+    LEFT JOIN campaign_leads cl ON cl.id = tc.campaign_lead_id AND cl.workspace_id = m.workspace_id
     WHERE m.workspace_id = $1 AND COALESCE(c.is_warmup, FALSE) = FALSE
     ORDER BY m.mailbox_id, m.thread_id, m.created_at DESC
   ),
@@ -136,7 +142,9 @@ class ThreadStateService {
   async campaignsWithThreads(workspaceId) {
     const { rows } = await db.query(
       `SELECT c.id, c.name FROM campaigns c
-       WHERE c.workspace_id = $1 AND c.is_deleted = FALSE AND EXISTS (SELECT 1 FROM messages m WHERE m.workspace_id = $1 AND m.campaign_id = c.id AND m.direction = 'inbound')
+       WHERE c.workspace_id = $1 AND c.is_deleted = FALSE AND COALESCE(c.is_warmup, FALSE) = FALSE
+         AND EXISTS (SELECT 1 FROM messages m WHERE m.workspace_id = $1 AND m.campaign_id = c.id
+                       AND EXISTS (SELECT 1 FROM messages im WHERE im.workspace_id = $1 AND im.mailbox_id = m.mailbox_id AND im.thread_id = m.thread_id AND im.direction = 'inbound'))
        ORDER BY c.name`,
       [workspaceId]
     );
