@@ -10,6 +10,9 @@ const router = express.Router();
 router.get("/", campaignController.listCampaigns);
 // Fixed paths must come before "/:id" so they are not read as a campaign id.
 router.get("/overview", campaignController.overview);
+router.get("/draft", campaignController.getDraft);
+router.put("/draft", campaignController.saveDraft);
+router.delete("/draft", campaignController.deleteDraft);
 router.get("/:id/analytics", campaignController.analytics);
 router.put("/:id/targets", campaignController.saveTargets);
 router.post("/", campaignController.createCampaign);

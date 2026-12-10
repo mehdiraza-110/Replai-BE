@@ -1,4 +1,5 @@
 const campaignService = require("../services/campaign.service");
+const campaignDraft = require("../services/campaignDraft.service");
 
 const ALLOWED_LEAD_FILE_EXTENSIONS = new Set(["csv", "xlsx", "xls", "txt"]);
 
@@ -180,5 +181,28 @@ module.exports.generateSequence = async (req, res) => {
     res.status(200).json({ success: true, message: "Sequence generated", data });
   } catch (error) {
     insightsError(res, error, "Unable to generate a sequence");
+  }
+};
+
+// Autosaved wizard draft (one per person per workspace).
+module.exports.getDraft = async (req, res) => {
+  try {
+    res.status(200).json({ success: true, message: "Draft fetched", data: await campaignDraft.get(req.workspaceId, req.user?.id) });
+  } catch (error) {
+    sendError(res, error, "Unable to load the draft");
+  }
+};
+module.exports.saveDraft = async (req, res) => {
+  try {
+    res.status(200).json({ success: true, message: "Draft saved", data: await campaignDraft.save(req.workspaceId, req.user?.id, req.body || {}) });
+  } catch (error) {
+    sendError(res, error, "Unable to save the draft");
+  }
+};
+module.exports.deleteDraft = async (req, res) => {
+  try {
+    res.status(200).json({ success: true, message: "Draft discarded", data: await campaignDraft.remove(req.workspaceId, req.user?.id) });
+  } catch (error) {
+    sendError(res, error, "Unable to discard the draft");
   }
 };

@@ -11,6 +11,7 @@ const emailService = require("./email.service");
 const smsService = require("./sms.service");
 const realtime = require("./realtime.service");
 const eventLog = require("./eventLog.service");
+const ghlService = require("./ghl.service");
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -91,6 +92,12 @@ async function notifyPositiveLead(p) {
     if (!workspaceId || !p.leadKey) return { notified: false, reason: "missing_ids" };
     if (!(await claim(workspaceId, p.leadKey))) return { notified: false, reason: "already_notified" };
 
+    // Destination CRM: send the lead to the GoHighLevel sub-accounts this workspace selected. Independent of the
+    // alert recipients below and never throws, so a GHL outage cannot hide the lead from the team.
+    const ghl = await ghlService.pushPositiveLead({
+      workspaceId, leadEmail: p.leadEmail, leadName: p.leadName, campaignName: p.campaignName, subject: p.subject, reply: p.reply, source: p.source,
+    });
+
     const ws = await db.query(`SELECT name FROM workspaces WHERE id = $1`, [workspaceId]);
     const workspaceName = ws.rows[0]?.name || `Workspace ${workspaceId}`;
     const who = p.leadName && p.leadName !== p.leadEmail ? `${p.leadName} (${p.leadEmail})` : p.leadEmail;
@@ -134,7 +141,7 @@ async function notifyPositiveLead(p) {
         result.pushed += 1;
       }
     }
-    return { notified: true, recipients: recipients.length, ...result };
+    return { notified: true, recipients: recipients.length, ...result, ghl };
   } catch (error) {
     console.error("Positive-lead alert failed:", error.message);
     return { notified: false, reason: "error", error: error.message };

@@ -45,6 +45,33 @@ async function testConnection(req, res) {
   }
 }
 
+async function saveAgency(req, res) {
+  try {
+    const data = await ghlService.saveAgencyConnection(req.workspaceId, { ...req.body, createdBy: req.user?.id ?? null });
+    res.status(200).json({ success: true, message: "GHL agency connection saved successfully", data });
+  } catch (error) {
+    sendError(res, error, "Unable to save GHL agency connection");
+  }
+}
+
+async function listLocations(req, res) {
+  try {
+    const data = await ghlService.listLocations(req.workspaceId);
+    res.status(200).json({ success: true, message: "GHL locations fetched successfully", data });
+  } catch (error) {
+    sendError(res, error, "Unable to fetch GHL locations");
+  }
+}
+
+async function setTargets(req, res) {
+  try {
+    const data = await ghlService.setTargets(req.workspaceId, req.body || {});
+    res.status(200).json({ success: true, message: "GHL lead destinations saved successfully", data });
+  } catch (error) {
+    sendError(res, error, "Unable to save GHL lead destinations");
+  }
+}
+
 function sendError(res, error, fallbackMessage) {
   res.status(error.statusCode || 500).json({
     success: false,
@@ -58,4 +85,7 @@ module.exports = {
   getConnection,
   saveConnection,
   testConnection,
+  saveAgency,
+  listLocations,
+  setTargets,
 };

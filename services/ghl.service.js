@@ -9,11 +9,12 @@ class GhlService {
   async getConnection(workspaceId) {
     const integration = await getActiveIntegration(workspaceId);
 
+    const serverKeyAvailable = serverKeyAllowed(workspaceId);
     if (!integration) {
-      return buildDisconnectedState();
+      return { ...buildDisconnectedState(), serverKeyAvailable };
     }
 
-    return mapIntegrationRow(integration);
+    return { ...mapIntegrationRow(integration), serverKeyAvailable };
   }
 
   async saveConnection(workspaceId, data) {
@@ -108,10 +109,24 @@ class GhlService {
   async testConnection(workspaceId, data = {}) {
     const startedAt = Date.now();
     const integration = await getIntegrationOrThrow(workspaceId);
-    const apiKey = cleanString(data.apiKey) || decrypt(integration);
+    const apiKey = cleanString(data.apiKey) || resolveApiKey(integration);
     const locationId = cleanString(data.locationId) || integration.location_id;
 
     try {
+      if (!locationId) {
+        // Agency connection: no single location to read, so prove the key works by listing sub-accounts.
+        const companyId = integration.company_id || (integration.use_server_key ? process.env.GHL_COMPANY_ID : null);
+        const found = await searchLocations(apiKey, companyId, 1);
+        const result = await db.query(
+          `UPDATE ghl_integrations
+           SET connection_status = 'Connected', api_status = 'Connected', last_api_request = NOW(), last_error = NULL, updated_at = NOW()
+           WHERE id = $1 AND workspace_id = $2 RETURNING *`,
+          [integration.id, workspaceId]
+        );
+        void found;
+        return mapIntegrationRow(result.rows[0]);
+      }
+
       const location = await ghlRequest(`/locations/${encodeURIComponent(locationId)}`, apiKey);
       const locationName = cleanString(location?.location?.name || location?.name) || integration.location_name;
 
@@ -159,6 +174,189 @@ class GhlService {
   }
 
   /**
+   * Agency (or single-location) connection with a private integration key. `useServerKey` borrows the key from the
+   * backend .env (GHL_PRIVATE_API_KEY) and is only allowed for workspaces listed in GHL_SERVER_KEY_WORKSPACE_IDS.
+   * When GHL ships a registered app this is where an OAuth token would be stored instead (auth_type = 'oauth').
+   */
+  async saveAgencyConnection(workspaceId, data) {
+    const useServerKey = Boolean(data.useServerKey);
+    const apiKey = cleanString(data.apiKey);
+    const companyId = cleanString(data.companyId) || (useServerKey ? cleanString(process.env.GHL_COMPANY_ID) : null);
+
+    if (useServerKey && !serverKeyAllowed(workspaceId)) {
+      throw httpError(403, "The shared GHL key is not enabled for this workspace");
+    }
+    const existing = await getActiveIntegration(workspaceId);
+    if (!useServerKey && !apiKey && !existing?.api_key_encrypted) throw httpError(400, "GHL private integration key is required");
+
+    const encrypted = apiKey && !useServerKey ? encrypt(apiKey) : null;
+    const startedAt = Date.now();
+    let row;
+    if (existing) {
+      const result = await db.query(
+        `UPDATE ghl_integrations
+            SET use_server_key = $1,
+                company_id = $2,
+                api_key_encrypted = CASE WHEN $1 THEN NULL WHEN $3::text IS NOT NULL THEN $3 ELSE api_key_encrypted END,
+                api_key_iv        = CASE WHEN $1 THEN NULL WHEN $3::text IS NOT NULL THEN $4 ELSE api_key_iv END,
+                api_key_tag       = CASE WHEN $1 THEN NULL WHEN $3::text IS NOT NULL THEN $5 ELSE api_key_tag END,
+                connection_status = 'Configured', api_status = 'Not tested', last_error = NULL, updated_at = NOW()
+          WHERE id = $6 AND workspace_id = $7 RETURNING *`,
+        [useServerKey, companyId, encrypted?.encrypted ?? null, encrypted?.iv ?? null, encrypted?.tag ?? null, existing.id, workspaceId]
+      );
+      row = result.rows[0];
+    } else {
+      const result = await db.query(
+        `INSERT INTO ghl_integrations (workspace_id, company_id, use_server_key, api_key_encrypted, api_key_iv, api_key_tag, connection_status, api_status, created_by)
+         VALUES ($1, $2, $3, $4, $5, $6, 'Configured', 'Not tested', $7) RETURNING *`,
+        [workspaceId, companyId, useServerKey, encrypted?.encrypted ?? null, encrypted?.iv ?? null, encrypted?.tag ?? null, data.createdBy ?? null]
+      );
+      row = result.rows[0];
+    }
+    await eventLogService.record({
+      eventType: "ghl.agency.saved", source: "ghl", appWorkspaceId: workspaceId, status: "Success",
+      durationMs: Date.now() - startedAt, createdBy: data.createdBy, metadata: { useServerKey, hasCompanyId: Boolean(companyId) },
+    });
+    const locationId = cleanString(data.locationId);
+    if (locationId) {
+      // Location-level key: there is exactly one sub-account, so it is the destination.
+      const r = await db.query(`UPDATE ghl_integrations SET location_id = $1, updated_at = NOW() WHERE id = $2 RETURNING *`, [locationId, row.id]);
+      row = r.rows[0];
+    }
+    return { ...mapIntegrationRow(row), serverKeyAvailable: serverKeyAllowed(workspaceId) };
+  }
+
+  /** Sub-accounts the saved key can see, flagged with the ones currently receiving leads. */
+  async listLocations(workspaceId) {
+    const integration = await getActiveIntegration(workspaceId);
+    if (!integration) throw httpError(400, "Connect GHL first");
+    const apiKey = resolveApiKey(integration);
+    const companyId = integration.company_id || (integration.use_server_key ? cleanString(process.env.GHL_COMPANY_ID) : null);
+    let locations;
+    try {
+      locations = await searchLocations(apiKey, companyId);
+    } catch (error) {
+      // A sub-account (location-level) key cannot search; fall back to the single location it belongs to.
+      if (integration.location_id && [401, 403, 404, 422].includes(error.statusCode)) {
+        const one = await ghlRequest(`/locations/${encodeURIComponent(integration.location_id)}`, apiKey);
+        const loc = one?.location || one;
+        locations = [{ id: integration.location_id, name: cleanString(loc?.name) || integration.location_name || integration.location_id }];
+      } else {
+        throw error;
+      }
+    }
+    const selected = new Set((integration.target_locations || []).map((l) => l.id));
+    return locations.map((l) => ({ ...l, selected: selected.has(l.id) }));
+  }
+
+  /** Chooses which sub-accounts receive leads. Names are re-read from GHL so the client cannot inject ids it cannot see. */
+  async setTargets(workspaceId, { locationIds, pushPositiveLeads, pipelines } = {}) {
+    const integration = await getActiveIntegration(workspaceId);
+    if (!integration) throw httpError(400, "Connect GHL first");
+    const ids = [...new Set((Array.isArray(locationIds) ? locationIds : []).map(cleanString).filter(Boolean))];
+    const available = ids.length ? await this.listLocations(workspaceId) : [];
+    const byId = new Map(available.map((l) => [l.id, l]));
+    const unknown = ids.filter((id) => !byId.has(id));
+    if (unknown.length) throw httpError(400, `Unknown GHL location(s): ${unknown.join(", ")}`);
+    const targets = ids.map((id) => ({ id, name: byId.get(id).name || id }));
+    // Optional per-location opportunity pipeline: { [locationId]: { pipelineId, stageId } }. Names are re-read from GHL.
+    const apiKey = resolveApiKey(integration);
+    for (const t of targets) {
+      const want = pipelines && pipelines[t.id];
+      if (!want) continue;
+      const found = await findPipelineStage(apiKey, t.id, cleanString(want.pipelineId), cleanString(want.stageId));
+      t.pipelineId = found.pipeline.id;
+      t.pipelineName = found.pipeline.name;
+      t.stageId = found.stage.id;
+      t.stageName = found.stage.name;
+    }
+    const result = await db.query(
+      `UPDATE ghl_integrations
+          SET target_locations = $1::jsonb,
+              push_positive_leads = COALESCE($2, push_positive_leads),
+              location_id = COALESCE($3, location_id),
+              location_name = COALESCE($4, location_name),
+              updated_at = NOW()
+        WHERE id = $5 AND workspace_id = $6 RETURNING *`,
+      [JSON.stringify(targets), typeof pushPositiveLeads === "boolean" ? pushPositiveLeads : null, targets[0]?.id ?? null, targets[0]?.name ?? null, integration.id, workspaceId]
+    );
+    return mapIntegrationRow(result.rows[0]);
+  }
+
+  /**
+   * Pushes a positive lead into every selected GHL sub-account: upserts the contact (tagged), then adds a note with
+   * the reply. Per-location failures are isolated. Never throws.
+   */
+  async pushPositiveLead({ workspaceId, leadEmail, leadName, campaignName, subject, reply, source }) {
+    try {
+      const email = cleanString(leadEmail);
+      if (!workspaceId || !email) return { pushed: 0, reason: "missing_ids" };
+      const integration = await getActiveIntegration(workspaceId);
+      const targets = integration?.target_locations || [];
+      if (!integration || !integration.push_positive_leads || !targets.length) return { pushed: 0, reason: "no_targets" };
+
+      const apiKey = resolveApiKey(integration);
+      const name = cleanString(leadName);
+      const [firstName, ...rest] = (name && name !== email ? name : "").split(/\s+/).filter(Boolean);
+      const tags = ["sendvybe", "positive-reply", ...(cleanString(campaignName) ? [cleanString(campaignName).slice(0, 60)] : [])];
+      const preview = String(reply || "").replace(/\s+/g, " ").trim().slice(0, 1000);
+      const note = [
+        "Positive reply received via SendVybe.",
+        campaignName ? `Campaign: ${campaignName}` : "",
+        subject ? `Subject: ${subject}` : "",
+        preview ? `\n"${preview}"` : "",
+      ].filter(Boolean).join("\n");
+
+      let pushed = 0;
+      for (const target of targets) {
+        const startedAt = Date.now();
+        try {
+          const contact = await ghlRequest("/contacts/upsert", apiKey, {
+            method: "POST",
+            body: {
+              locationId: target.id, email, tags, source: "SendVybe",
+              ...(firstName ? { firstName } : {}), ...(rest.length ? { lastName: rest.join(" ") } : {}),
+            },
+          });
+          const contactId = contact?.contact?.id || contact?.id;
+          if (!contactId) throw new Error("GHL did not return a contact ID for this lead");
+          // The contact is what matters; a note failure should not mark the push as failed.
+          await ghlRequest(`/contacts/${encodeURIComponent(contactId)}/notes`, apiKey, { method: "POST", body: { body: note } }).catch(() => {});
+          // Pipeline destination: one opportunity per contact in that pipeline (never duplicated on a second reply).
+          let opportunityId = null;
+          if (target.pipelineId && target.stageId) {
+            opportunityId = await ensureOpportunity(apiKey, {
+              locationId: target.id, contactId, pipelineId: target.pipelineId, stageId: target.stageId,
+              name: name && name !== email ? name : email,
+            });
+          }
+          pushed += 1;
+          await db.query(
+            `UPDATE ghl_integrations SET synced_leads = synced_leads + 1, last_api_request = NOW(), last_sync_at = NOW(), last_error = NULL, updated_at = NOW() WHERE id = $1`,
+            [integration.id]
+          );
+          await eventLogService.record({
+            eventType: "ghl.lead.pushed", source: "ghl", appWorkspaceId: workspaceId, status: "Success",
+            workspaceId: target.id, workspaceName: target.name, campaignName, leadEmail: email,
+            durationMs: Date.now() - startedAt, metadata: { contactId, opportunityId, pipeline: target.pipelineName || null, stage: target.stageName || null, origin: source || null },
+          });
+        } catch (error) {
+          await db.query(`UPDATE ghl_integrations SET last_error = $1, last_api_request = NOW(), updated_at = NOW() WHERE id = $2`, [error.message, integration.id]).catch(() => {});
+          await eventLogService.record({
+            eventType: "ghl.lead.push_failed", source: "ghl", appWorkspaceId: workspaceId, status: "Failed",
+            workspaceId: target.id, workspaceName: target.name, campaignName, leadEmail: email,
+            durationMs: Date.now() - startedAt, errorMessage: error.message,
+          });
+        }
+      }
+      return { pushed, targets: targets.length };
+    } catch (error) {
+      console.error("GHL lead push failed:", error.message);
+      return { pushed: 0, reason: "error", error: error.message };
+    }
+  }
+
+  /**
    * Best-effort push of a lead's reply into GHL Conversations, once an AI agent's
    * reply has actually gone out (either auto-sent, or approved by a human reviewer).
    * Never throws — a misconfigured or unreachable GHL connection should not block
@@ -173,12 +371,12 @@ class GhlService {
     if (!workspaceId) return { synced: false, reason: "missing_workspace" };
 
     const integration = await getActiveIntegration(workspaceId);
-    if (!integration || integration.connection_status !== "Connected") {
+    if (!integration || integration.connection_status !== "Connected" || !integration.location_id) {
       return { synced: false, reason: "not_connected" };
     }
 
     try {
-      const apiKey = decrypt(integration);
+      const apiKey = resolveApiKey(integration);
       const contact = await ghlRequest("/contacts/upsert", apiKey, {
         method: "POST",
         body: {
@@ -302,6 +500,30 @@ async function ghlRequest(path, apiKey, options = {}) {
   }
 }
 
+/** Reads a location's pipelines and returns the named pipeline + stage, or throws a 400 the UI can show. */
+async function findPipelineStage(apiKey, locationId, pipelineId, stageId) {
+  if (!pipelineId || !stageId) throw httpError(400, "Choose both a pipeline and a stage");
+  const data = await ghlRequest(`/opportunities/pipelines?locationId=${encodeURIComponent(locationId)}`, apiKey);
+  const pipeline = (data.pipelines || []).find((p) => p.id === pipelineId);
+  if (!pipeline) throw httpError(400, `Pipeline ${pipelineId} was not found in that GHL location`);
+  const stage = (pipeline.stages || []).find((st) => st.id === stageId);
+  if (!stage) throw httpError(400, `Stage ${stageId} was not found in pipeline "${pipeline.name}"`);
+  return { pipeline: { id: pipeline.id, name: pipeline.name }, stage: { id: stage.id, name: stage.name } };
+}
+
+/** Creates the opportunity unless the contact already has one in this pipeline. Returns its id. */
+async function ensureOpportunity(apiKey, { locationId, contactId, pipelineId, stageId, name }) {
+  const qs = new URLSearchParams({ location_id: locationId, contact_id: contactId, pipeline_id: pipelineId, limit: "1" });
+  const existing = await ghlRequest(`/opportunities/search?${qs}`, apiKey).catch(() => null);
+  const found = existing?.opportunities?.[0];
+  if (found?.id) return found.id;
+  const created = await ghlRequest("/opportunities/", apiKey, {
+    method: "POST",
+    body: { pipelineId, locationId, name: String(name).slice(0, 200), pipelineStageId: stageId, status: "open", contactId, source: "SendVybe" },
+  });
+  return created?.opportunity?.id || created?.id || null;
+}
+
 async function markIntegrationFailure(integrationId, message, workspaceId) {
   await db.query(
     `UPDATE ghl_integrations
@@ -315,14 +537,55 @@ async function markIntegrationFailure(integrationId, message, workspaceId) {
   );
 }
 
+function httpError(statusCode, message) {
+  const error = new Error(message);
+  error.statusCode = statusCode;
+  return error;
+}
+
+/** The platform key in .env may only be borrowed by the workspaces named in GHL_SERVER_KEY_WORKSPACE_IDS. */
+function serverKeyAllowed(workspaceId) {
+  if (!process.env.GHL_PRIVATE_API_KEY) return false;
+  const ids = String(process.env.GHL_SERVER_KEY_WORKSPACE_IDS || "").split(/[,;\s]+/).filter(Boolean);
+  return ids.includes(String(workspaceId));
+}
+
+function resolveApiKey(integration) {
+  if (integration.use_server_key) {
+    if (!serverKeyAllowed(integration.workspace_id)) throw httpError(400, "The shared GHL key is not available for this workspace");
+    return process.env.GHL_PRIVATE_API_KEY;
+  }
+  if (!integration.api_key_encrypted) throw httpError(400, "GHL API key is not configured");
+  return decrypt(integration);
+}
+
+async function searchLocations(apiKey, companyId, max = 500) {
+  const out = [];
+  const limit = Math.min(100, max);
+  for (let skip = 0; skip < max; skip += limit) {
+    const qs = new URLSearchParams({ limit: String(limit), skip: String(skip) });
+    if (companyId) qs.set("companyId", companyId);
+    const page = await ghlRequest(`/locations/search?${qs}`, apiKey);
+    const rows = Array.isArray(page?.locations) ? page.locations : [];
+    for (const l of rows) out.push({ id: l.id, name: cleanString(l.name) || l.id, email: cleanString(l.email) });
+    if (rows.length < limit) break;
+  }
+  return out;
+}
+
 function mapIntegrationRow(row) {
   return {
     id: row.id,
     provider: "GHL",
     locationId: row.location_id,
     locationName: row.location_name,
-    apiKeyConfigured: Boolean(row.api_key_encrypted),
-    apiKeyPreview: row.api_key_encrypted ? "••••••••" : null,
+    apiKeyConfigured: Boolean(row.api_key_encrypted) || Boolean(row.use_server_key),
+    apiKeyPreview: row.api_key_encrypted || row.use_server_key ? "••••••••" : null,
+    authType: row.auth_type || "private_key",
+    companyId: row.company_id || "",
+    useServerKey: Boolean(row.use_server_key),
+    targetLocations: row.target_locations || [],
+    pushPositiveLeads: row.push_positive_leads !== false,
     connectionStatus: row.connection_status,
     apiStatus: row.api_status,
     syncedLeads: row.synced_leads,
@@ -341,6 +604,11 @@ function buildDisconnectedState() {
     locationName: "",
     apiKeyConfigured: false,
     apiKeyPreview: null,
+    authType: "private_key",
+    companyId: "",
+    useServerKey: false,
+    targetLocations: [],
+    pushPositiveLeads: true,
     connectionStatus: "Disconnected",
     apiStatus: "Not configured",
     syncedLeads: 0,
