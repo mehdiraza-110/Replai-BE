@@ -513,15 +513,27 @@ async function findPipelineStage(apiKey, locationId, pipelineId, stageId) {
 
 /** Creates the opportunity unless the contact already has one in this pipeline. Returns its id. */
 async function ensureOpportunity(apiKey, { locationId, contactId, pipelineId, stageId, name }) {
-  const qs = new URLSearchParams({ location_id: locationId, contact_id: contactId, pipeline_id: pipelineId, limit: "1" });
-  const existing = await ghlRequest(`/opportunities/search?${qs}`, apiKey).catch(() => null);
-  const found = existing?.opportunities?.[0];
-  if (found?.id) return found.id;
-  const created = await ghlRequest("/opportunities/", apiKey, {
-    method: "POST",
-    body: { pipelineId, locationId, name: String(name).slice(0, 200), pipelineStageId: stageId, status: "open", contactId, source: "SendVybe" },
-  });
-  return created?.opportunity?.id || created?.id || null;
+  const find = async () => {
+    const qs = new URLSearchParams({ location_id: locationId, contact_id: contactId, pipeline_id: pipelineId, limit: "1" });
+    const existing = await ghlRequest(`/opportunities/search?${qs}`, apiKey).catch(() => null);
+    return existing?.opportunities?.[0]?.id || null;
+  };
+  const found = await find();
+  if (found) return found;
+  try {
+    const created = await ghlRequest("/opportunities/", apiKey, {
+      method: "POST",
+      body: { pipelineId, locationId, name: String(name).slice(0, 200), pipelineStageId: stageId, status: "open", contactId, source: "SendVybe" },
+    });
+    return created?.opportunity?.id || created?.id || null;
+  } catch (error) {
+    // GHL's search index can lag a few seconds behind a create: a "duplicate" answer means it is already there.
+    if (/duplicate/i.test(error.message)) {
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      return (await find()) || null;
+    }
+    throw error;
+  }
 }
 
 async function markIntegrationFailure(integrationId, message, workspaceId) {
