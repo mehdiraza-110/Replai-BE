@@ -1,6 +1,8 @@
 const crypto = require("crypto");
 const db = require("../../config/db.config");
 const googleCalendar = require("../googleCalendar.service");
+const outlookCalendar = require("../outlookCalendar.service");
+const calendarConnections = require("../calendarConnections.service");
 const meetingBooking = require("../meetingBooking.service");
 const slotSelection = require("../slotSelection.service");
 const workspaceSettings = require("../settings/preferences.service");
@@ -62,6 +64,7 @@ const provider = {
   fetchBusy: (connection, from, to, timezone) => meetingBooking.fetchBusy(connection, from, to, timezone),
 
   async createEvent(connection, { summary, description, startTime, endTime, timezone, attendees, staticLink }) {
+    if (connection?.provider === "outlook") return outlookCalendar.createEvent(connection, { summary, description, startTime, endTime, attendees, staticLink });
     const accessToken = await googleCalendar.getValidAccessToken(connection);
     const calendarId = connection.calendar_id || "primary";
     const response = await fetch(`https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events?conferenceDataVersion=1&sendUpdates=all`, {
@@ -154,7 +157,7 @@ class SchedulingService {
       [workspaceId, preferredUserId]
     );
     for (const user of rows) {
-      const connection = await googleCalendar.getConnectedForUser(workspaceId, user.id);
+      const connection = await calendarConnections.getConnectedForUser(workspaceId, user.id);
       if (!connection) continue;
       const availability = await this.getAvailability(workspaceId, user.id);
       return { userId: user.id, email: user.email, name: [user.first_name, user.last_name].filter(Boolean).join(" ") || user.email, connection, availability };

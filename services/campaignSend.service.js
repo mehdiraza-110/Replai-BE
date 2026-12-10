@@ -13,6 +13,7 @@ const { renderMessage, hasUnresolvedPlaceholders, buildRawMimeMessage } = requir
 // the cron in index.js should run this every few minutes.
 const MAX_SENDS_PER_MAILBOX_PER_TICK = 1;
 const MAX_SEND_ATTEMPTS = 5;
+const TICK_MINUTES = 3; // the cron in index.js runs the send engine every 3 minutes
 
 const envInt = (name, fallback) => {
   const value = Number.parseInt(process.env[name], 10);
@@ -25,7 +26,7 @@ const envInt = (name, fallback) => {
  * Tunable with POSTAL_IP_CAP_START / POSTAL_IP_CAP_STEP / POSTAL_IP_CAP_MAX.
  */
 function ipDailyCap(ageDays) {
-  return Math.min(envInt("POSTAL_IP_CAP_MAX", 60), envInt("POSTAL_IP_CAP_START", 10) + envInt("POSTAL_IP_CAP_STEP", 2) * Math.max(0, ageDays || 0));
+  return Math.min(envInt("POSTAL_IP_CAP_MAX", 300), envInt("POSTAL_IP_CAP_START", 40) + envInt("POSTAL_IP_CAP_STEP", 10) * Math.max(0, ageDays || 0));
 }
 
 class CampaignSendService {
@@ -40,6 +41,8 @@ class CampaignSendService {
     );
 
     const results = [];
+    // Emails sent from each sending IP during this whole tick, across every campaign (the per-tick chunk limit is shared).
+    this.runIpSent = new Map();
     // Workspaces whose email limit is used up for this tick: their campaigns are skipped (leads stay Pending, nothing
     // is marked failed) and it is logged once per workspace, not once per lead.
     const blocked = new Set();
@@ -86,6 +89,7 @@ class CampaignSendService {
     let sentCount = 0;
     // Emails already sent from each sending IP during this tick, on top of what the database counted when the tick began.
     const ipSentThisTick = new Map();
+    const ipRunSent = this.runIpSent || new Map();
     for (const mailbox of mailboxes) {
       // A campaign deleted/paused while this tick was running must stop sending right away.
       if (!campaign.is_warmup) {
@@ -112,7 +116,14 @@ class CampaignSendService {
       if (!campaign.is_warmup && mailbox.provider === "postal") {
         ipKey = mailbox.ip_id ? `ip:${mailbox.ip_id}` : `mailbox:${mailbox.id}`;
         const sentToday = mailbox.ip_id ? Number(mailbox.ip_sent_today) : mailbox.sent_today + mailbox.market_sent_today;
-        const ipRoom = ipDailyCap(mailbox.ip_id ? mailbox.ip_age_days : 0) - sentToday - (ipSentThisTick.get(ipKey) || 0);
+        const ipCap = ipDailyCap(mailbox.ip_id ? mailbox.ip_age_days : 0);
+        const ipTickSent = ipSentThisTick.get(ipKey) || 0;
+        // An IP's day is spread over the sending window like a mailbox's: by now it may have sent only its share of the cap
+        // (never the whole cap in the first minutes), and no more than a small chunk per tick, so a limit that was just raised
+        // or a tick that was missed cannot turn into a burst.
+        const ipPaced = Math.ceil(ipCap * windowProgress(campaign)) - sentToday - ipTickSent;
+        const ipTickMax = Math.max(1, Math.ceil((2 * ipCap) / Math.max(1, windowMinutes(campaign) / TICK_MINUTES))) - (ipRunSent.get(ipKey) || 0);
+        const ipRoom = Math.min(ipCap - sentToday - ipTickSent, ipPaced, ipTickMax);
         batchSize = Math.min(batchSize, ipRoom);
         if (batchSize <= 0) continue;
       }
@@ -124,7 +135,7 @@ class CampaignSendService {
         for (const lead of dueFollowUps) {
           const outcome = await this.sendToLead(campaign, mailbox, lead, { followUp: lead.followup });
           if (outcome.reason === "email_limit_reached") return { campaignId: campaign.id, sent: sentCount, reason: "email_limit_reached" };
-          if (outcome.sent) { sentCount += 1; if (ipKey) ipSentThisTick.set(ipKey, (ipSentThisTick.get(ipKey) || 0) + 1); }
+          if (outcome.sent) { sentCount += 1; if (ipKey) { ipSentThisTick.set(ipKey, (ipSentThisTick.get(ipKey) || 0) + 1); ipRunSent.set(ipKey, (ipRunSent.get(ipKey) || 0) + 1); } }
           batchSize -= 1;
         }
         if (batchSize <= 0) continue;
@@ -134,7 +145,7 @@ class CampaignSendService {
       for (const lead of leads) {
         const outcome = await this.sendToLead(campaign, mailbox, lead);
         if (outcome.reason === "email_limit_reached") return { campaignId: campaign.id, sent: sentCount, reason: "email_limit_reached" };
-        if (outcome.sent) { sentCount += 1; if (ipKey) ipSentThisTick.set(ipKey, (ipSentThisTick.get(ipKey) || 0) + 1); }
+        if (outcome.sent) { sentCount += 1; if (ipKey) { ipSentThisTick.set(ipKey, (ipSentThisTick.get(ipKey) || 0) + 1); ipRunSent.set(ipKey, (ipRunSent.get(ipKey) || 0) + 1); } }
       }
     }
 
@@ -405,6 +416,13 @@ function isWithinSendingWindow(campaign, now = new Date()) {
   const endMinutes = endH * 60 + endM;
 
   return currentMinutes >= startMinutes && currentMinutes <= endMinutes;
+}
+
+/** Length of the campaign's sending window in minutes. */
+function windowMinutes(campaign) {
+  const [startH, startM] = String(campaign.window_start || "00:00").split(":").map(Number);
+  const [endH, endM] = String(campaign.window_end || "23:59").split(":").map(Number);
+  return Math.max(1, endH * 60 + endM - (startH * 60 + startM));
 }
 
 /** How far "now" is through the campaign's sending window, 0 (just opened) to 1 (closing), in the campaign's timezone. */

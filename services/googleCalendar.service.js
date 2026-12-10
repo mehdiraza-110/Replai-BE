@@ -211,6 +211,8 @@ class GoogleCalendarService {
        RETURNING id, provider, google_email, status, created_at`,
       [workspaceId, userId, email, a.encrypted, a.iv, a.tag, r.encrypted, r.iv, r.tag, expiryFromSeconds(tokens.expires_in)]
     );
+    // One calendar per person: connecting Google replaces an Outlook connection.
+    await db.query(`DELETE FROM calendar_connections WHERE workspace_id = $1 AND user_id = $2 AND provider <> 'google'`, [workspaceId, userId]);
     return mapConnectionRow(result.rows[0]);
   }
 
@@ -605,4 +607,7 @@ function cleanString(value) {
   return text.length > 0 ? text : null;
 }
 
-module.exports = new GoogleCalendarService();
+const service = new GoogleCalendarService();
+// Shared with the Outlook service: the same encryption key, signed OAuth state and connection row shape.
+service.shared = { signState, verifyState, encrypt, decrypt, expiryFromSeconds, mapConnectionRow, markRevoked, buildRevokedError, normalizeWorkspaceId, cleanString };
+module.exports = service;

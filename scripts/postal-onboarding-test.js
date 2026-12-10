@@ -15,6 +15,7 @@ const check = (name, fn) => Promise.resolve().then(fn).then(() => { pass++; cons
 const stamp = Date.now();
 
 process.env.POSTAL_SSH_HOST = "postal.test";
+delete process.env.DYNADOT_API_PROD_KEY;
 const json = (o) => `noise\n__JSON_BEGIN__${JSON.stringify(o)}__JSON_END__\nnoise`;
 const recordsFor = (name, id) => ({ verification: `postal-verification TOK${id}`, spf: "v=spf1 a mx include:spf.postal.kovalr.com ~all", dkim_name: `postal-${id}._domainkey`, dkim: `v=DKIM1; t=s; h=sha256; p=KEY${id};`, return_path: `psrp.${name}`, return_target: "rp.postal.kovalr.com", mx: ["mta.kovalr.com"], verified: false });
 let scripts = [], postalDomains = {}, poolFull = false, verifyOk = false;

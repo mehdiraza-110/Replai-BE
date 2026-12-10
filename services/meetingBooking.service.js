@@ -1,6 +1,7 @@
 const crypto = require("crypto");
 const db = require("../config/db.config");
 const googleCalendarService = require("./googleCalendar.service");
+const outlookCalendarService = require("./outlookCalendar.service");
 
 const FREE_BUSY_URL = "https://www.googleapis.com/calendar/v3/freeBusy";
 const CALENDAR_EVENTS_URL = "https://www.googleapis.com/calendar/v3/calendars";
@@ -54,6 +55,7 @@ class MeetingBookingService {
   }
 
   async fetchBusy(connection, timeMin, timeMax, timeZone) {
+    if (connection?.provider === "outlook") return outlookCalendarService.fetchBusy(connection, timeMin, timeMax);
     const accessToken = await googleCalendarService.getValidAccessToken(connection);
     const calendarId = connection.calendar_id || "primary";
 

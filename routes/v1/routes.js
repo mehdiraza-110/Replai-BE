@@ -60,7 +60,7 @@ router.use('/leads', TenantGuard, leadRoutes);
 router.use('/analytics', TenantGuard, analyticsRoutes);
 router.use('/knowledge', TenantGuard, knowledgeRoutes);
 router.use('/notifications', TenantGuard, notificationRoutes);
-router.use('/calendar', tenantGuardExcept('GET /google/callback'), calendarRoutes); // callback is verified via signed OAuth state
+router.use('/calendar', tenantGuardExcept('GET /google/callback', 'GET /outlook/callback'), calendarRoutes); // callback is verified via signed OAuth state
 // Reading domains/mailboxes is shared (the auto responder and workflows send through mailboxes);
 // changing them is Cold Mailer work, so members without that product can't.
 const coldMailerForWrites = (req, res, next) => (req.method === 'GET' || req.method === 'HEAD' ? next() : coldMailer(req, res, next));
@@ -103,6 +103,7 @@ router.use('/orders', TenantGuard, coldMailer, orderRoutes);
 const { TicketUser, StaffOnly } = require('../../middlewares/ticketUser.middleware');
 router.use('/feedback', TicketUser, require('./feedback.routes'));
 router.use('/asana', TicketUser, StaffOnly, require('./asana.routes'));
+router.use('/support-agent', TicketUser, require('./supportAgent.routes'));
 
 // Platform administration: super admin only, no workspace needed
 router.use('/admin', require('../../middlewares/superAdmin.middleware'), adminRoutes);

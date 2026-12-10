@@ -1,6 +1,7 @@
 const db = require("../config/db.config");
 const postalAdmin = require("./postalAdmin.service");
 const porkbun = require("./porkbun.service");
+const dynadot = require("./dynadot.service");
 const postalDns = require("./postalDns.service");
 const warmnet = require("./warmnet.service");
 
@@ -23,7 +24,7 @@ function recordsFrom(domain, r) {
 
 /** What onboarding needs and whether this server has it. */
 function readiness() {
-  return { mailServer: postalAdmin.configured(), dns: porkbun.configured(), perPool: postalAdmin.cfg().perPool };
+  return { mailServer: postalAdmin.configured(), dns: porkbun.configured() || dynadot.configured(), perPool: postalAdmin.cfg().perPool };
 }
 
 /**
@@ -39,7 +40,10 @@ async function onboard(actorId, input = {}) {
   if (!names.length) throw bad("Provide at least one domain.");
   if (names.length > MAX_PER_REQUEST) throw bad(`At most ${MAX_PER_REQUEST} domains at a time.`);
   const dryRun = Boolean(input.dryRun);
-  const owned = new Set(await porkbun.listDomains());
+  const owned = new Set(porkbun.configured() ? await porkbun.listDomains() : []);
+  // Domains moved over from another provider can sit at Dynadot instead; their records are replaced, not merged.
+  const atDynadot = new Set(dynadot.configured() && input.dnsProvider !== "porkbun" ? await dynadot.listDomains() : []);
+  const mailboxesByDomain = input.mailboxesByDomain || {};
   const results = [];
 
   for (const name of names) {
@@ -49,13 +53,14 @@ async function onboard(actorId, input = {}) {
       postalAdmin.assertDomain(name);
       const { rows: have } = await db.query(`SELECT id FROM domains WHERE domain = $1 AND COALESCE(is_deleted, FALSE) = FALSE`, [name]);
       if (have[0]) throw bad("This domain is already in the system.", 409);
-      if (!owned.has(name)) throw bad("This domain isn't in the Porkbun account, so its DNS can't be set up here.", 422);
-      step("porkbun", true, "Domain found in Porkbun.");
+      const registrar = atDynadot.has(name) ? "Dynadot" : "Porkbun";
+      if (!owned.has(name) && registrar === "Porkbun") throw bad(dynadot.configured() ? "This domain isn't in the Porkbun or Dynadot account, so its DNS can't be set up here." : "This domain isn't in the Porkbun account, so its DNS can't be set up here.", 422);
+      step(registrar === "Dynadot" ? "dynadot" : "porkbun", true, `Domain found at ${registrar}.`);
 
       const post = await postalAdmin.provision(name, { dryRun });
       step("postal", true, `${post.existed ? "Already in" : dryRun ? "Would be added to" : "Added to"} the mail server; ${post.route ? "replies route to this app" : "reply route is added once the domain verifies"}; sending IP pool ${post.pool?.name || "none"}.`);
 
-      const dns = await porkbun.applyRecords(name, recordsFrom(name, post.records), { dryRun });
+      const dns = await (registrar === "Dynadot" ? dynadot : porkbun).applyRecords(name, recordsFrom(name, post.records), { dryRun });
       step("dns", dns.conflicts.length === 0, `${dryRun ? "Would add" : "Added"} ${dns.added.length} record(s), ${dns.alreadyThere.length} already there${dns.conflicts.length ? `, ${dns.conflicts.length} conflict(s) to fix by hand (${dns.conflicts.map((c) => c.key).join(", ")})` : ""}.`);
 
       if (dryRun) { results.push({ domain: name, ok: true, dryRun: true, steps, pool: post.pool, dns }); continue; }
@@ -67,12 +72,12 @@ async function onboard(actorId, input = {}) {
       step("verify", !verify.error && verify.status?.verified === true, verify.error ? "Postal couldn't be asked just now." : verify.status.verified ? "Postal has verified the domain." : "DNS hasn't spread yet. Use Re-check in a few minutes.");
 
       const reg = await warmnet.registerDomains(actorId, {
-        domains: [{ domain: name, ip: post.pool?.ip, hostname: post.pool?.hostname, pool: post.pool?.name, dkimSelector: selectorOf(post.records.dkim_name) }],
-        mailboxesPerDomain: input.mailboxesPerDomain, workspaceId: input.workspaceId, autoStart: input.autoStart,
+        domains: [{ domain: name, ip: post.pool?.ip, hostname: post.pool?.hostname, pool: post.pool?.name, dkimSelector: selectorOf(post.records.dkim_name), registrar, mailboxes: mailboxesByDomain[name] }],
+        mailboxesPerDomain: input.mailboxesPerDomain, workspaceId: input.workspaceId, autoStart: input.autoStart, initialState: input.initialState,
       });
       const r = reg.results[0];
       step("app", Boolean(r?.ok), r?.ok ? `Registered with ${r.mailboxes} inbox(es), queued for warm-up.` : r?.error || "Could not register.");
-      results.push({ domain: name, ok: Boolean(r?.ok), steps, pool: post.pool, dns, needsAttention: dns.conflicts.length > 0 });
+      results.push({ domain: name, ok: Boolean(r?.ok), mailboxIds: r?.mailboxIds, steps, pool: post.pool, dns, needsAttention: dns.conflicts.length > 0 });
     } catch (error) {
       step("failed", false, error.message);
       results.push({ domain: name, ok: false, steps, error: error.message });

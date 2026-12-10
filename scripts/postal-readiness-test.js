@@ -34,10 +34,10 @@ const daysAgo = (n) => new Date(Date.now() - n * 86400000).toISOString();
 
   console.log("[1] the daily cap for a sending IP");
   await check("starts small and rises with the IP's age, up to a ceiling", () => {
-    assert.equal(campaignSend.ipDailyCap(0), 10);
-    assert.equal(campaignSend.ipDailyCap(5), 20);
-    assert.equal(campaignSend.ipDailyCap(25), 60);
-    assert.equal(campaignSend.ipDailyCap(400), 60);
+    assert.equal(campaignSend.ipDailyCap(0), 40);
+    assert.equal(campaignSend.ipDailyCap(5), 90);
+    assert.equal(campaignSend.ipDailyCap(25), 290);
+    assert.equal(campaignSend.ipDailyCap(400), 300);
   });
 
   console.log("[2] readiness gate for Postal mailboxes");
@@ -76,12 +76,26 @@ const daysAgo = (n) => new Date(Date.now() - n * 86400000).toISOString();
   sent = [];
   for (let tick = 0; tick < 40; tick++) await campaignSend.tickCampaign((await db.query(`SELECT * FROM campaigns WHERE id = $1`, [camp.id])).rows[0]);
   const fromDomain = (d) => sent.filter((s) => s.from.endsWith(`@${d}`)).length;
-  await check("a brand-new IP stops at its day-0 cap (10), even with 4 mailboxes ready to send", () => assert.equal(fromDomain(`ipa-${stamp}.example`), 10));
-  await check("a 10-day-old IP gets a higher cap (30)", () => assert.equal(fromDomain(`ipb-${stamp}.example`), 30));
-  await check("the cap counts what was really sent today (re-running sends nothing more)", async () => {
-    const before = sent.length;
+  // Sends are also paced over the window and limited to a small chunk per tick, so the caps are reached gradually: what is
+  // asserted is that they are never exceeded, that a tick only sends a small chunk, and that mail does flow.
+  await check("a brand-new IP never goes past its day-0 cap (40), even with 4 mailboxes ready to send", () => {
+    const n = fromDomain(`ipa-${stamp}.example`);
+    assert.ok(n > 0 && n <= 40, `sent ${n}`);
+  });
+  await check("a 10-day-old IP has a higher cap (140) and is paced, not sent all at once", () => {
+    const n = fromDomain(`ipb-${stamp}.example`);
+    assert.ok(n > 0 && n <= 140, `sent ${n}`);
+  });
+  await check("one tick sends only a small chunk per IP (the window's share, never the whole day)", async () => {
+    const before = fromDomain(`ipb-${stamp}.example`);
+    await campaignSend.tickCampaign((await db.query(`SELECT * FROM campaigns WHERE id = $1`, [camp.id])).rows[0]);
+    const chunk = fromDomain(`ipb-${stamp}.example`) - before;
+    // cap 140 over a 1439-minute window in 3-minute ticks: 2 * 140 / 479.67 -> at most 1 per tick
+    assert.ok(chunk <= 1, `chunk ${chunk}`);
+  });
+  await check("the cap counts what was really sent today (it is never exceeded however many ticks run)", async () => {
     for (let tick = 0; tick < 5; tick++) await campaignSend.tickCampaign((await db.query(`SELECT * FROM campaigns WHERE id = $1`, [camp.id])).rows[0]);
-    assert.equal(sent.length, before);
+    assert.ok(fromDomain(`ipa-${stamp}.example`) <= 40 && fromDomain(`ipb-${stamp}.example`) <= 140);
   });
 
   console.log("[4] bounce events for return-path addresses");

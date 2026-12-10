@@ -459,13 +459,17 @@ class WarmnetService {
         }
         const dom = await client.query(
           `INSERT INTO domains (domain, registrar, dns_provider, provider, status, spf_status, dkim_status, dmarc_status, mx_status, created_by, workspace_id, dkim_selector, last_checked_at, last_error)
-           VALUES ($1, 'Porkbun', 'Porkbun', 'Postal', $4, $5, $6, $7, $8, $2, $3, $9, NOW(), $10) RETURNING id`,
-          [name, actorId || null, workspaceId, dnsStatus.overall, dnsStatus.spf, dnsStatus.dkim, dnsStatus.dmarc, dnsStatus.mx, dnsByName.get(name)?.selector || null, dnsStatus.note]
+           VALUES ($1, $11, $11, 'Postal', $4, $5, $6, $7, $8, $2, $3, $9, NOW(), $10) RETURNING id`,
+          [name, actorId || null, workspaceId, dnsStatus.overall, dnsStatus.spf, dnsStatus.dkim, dnsStatus.dmarc, dnsStatus.mx, dnsByName.get(name)?.selector || null, dnsStatus.note, item.registrar === "Dynadot" ? "Dynadot" : "Porkbun"]
         );
         const domainId = dom.rows[0].id;
         await client.query(`INSERT INTO warmnet_domains (domain_id, ip_id) VALUES ($1, $2)`, [domainId, ipId]);
 
-        const people = generatePeople(perDomain, used);
+        // An explicit mailbox list (moving existing inboxes over) wins over generated names.
+        const given = Array.isArray(item.mailboxes) ? item.mailboxes.filter((m) => /^[a-z0-9._-]{1,64}$/i.test(String(m?.localPart || ""))).slice(0, 10) : [];
+        const people = given.length ? given.map((m) => ({ localPart: String(m.localPart).toLowerCase(), displayName: String(m.displayName || m.localPart).trim() })) : generatePeople(perDomain, used);
+        const startState = input.initialState === "ready" ? "ready" : input.autoStart ? "warming" : "queued";
+        const mailboxIds = [];
         let created = 0;
         for (const person of people) {
           const email = `${person.localPart}@${name}`;
@@ -475,13 +479,14 @@ class WarmnetService {
             [domainId, email, person.localPart, person.displayName, actorId || null, workspaceId]
           );
           await client.query(
-            `INSERT INTO warmnet_mailboxes (mailbox_id, state, started_at) VALUES ($1, $2, $3)`,
-            [mb.rows[0].id, input.autoStart ? "warming" : "queued", input.autoStart ? new Date() : null]
+            `INSERT INTO warmnet_mailboxes (mailbox_id, state, started_at, ready_at) VALUES ($1, $2, $3, $4)`,
+            [mb.rows[0].id, startState, startState === "warming" ? new Date() : null, startState === "ready" ? new Date() : null]
           );
+          mailboxIds.push(mb.rows[0].id);
           created += 1;
         }
         await client.query("COMMIT");
-        results.push({ domain: name, ok: true, domainId, mailboxes: created });
+        results.push({ domain: name, ok: true, domainId, mailboxes: created, mailboxIds });
       } catch (error) {
         await client.query("ROLLBACK").catch(() => {});
         results.push({ domain: name, ok: false, error: error instanceof WorkspaceError ? error.message : "Could not register this domain." });

@@ -1,4 +1,5 @@
 const googleCalendarService = require("../services/googleCalendar.service");
+const outlookCalendarService = require("../services/outlookCalendar.service");
 
 async function listConnections(req, res) {
   try {
@@ -51,6 +52,22 @@ async function handleGoogleCallback(req, res) {
   }
 }
 
+/** Same popup flow as Google. Microsoft reports a refusal as ?error=...&error_description=... instead of a code. */
+async function handleOutlookCallback(req, res) {
+  try {
+    if (req.query.error) {
+      const error = new Error(String(req.query.error_description || req.query.error).split(/\r?\n/)[0].slice(0, 300));
+      error.statusCode = 400;
+      throw error;
+    }
+    await outlookCalendarService.handleCallback(req.query.code, req.query.state);
+    res.status(200).type("html").send(buildPopupPage({ type: "outlook-calendar-connected" }));
+  } catch (error) {
+    console.error("Outlook Calendar callback failed:", error.message);
+    res.status(error.statusCode || 500).type("html").send(buildPopupPage({ type: "outlook-calendar-error", message: error.message || "Connection failed" }));
+  }
+}
+
 async function disconnectConnection(req, res) {
   try {
     const data = await googleCalendarService.disconnectConnection(req.params.id, req.workspaceId);
@@ -67,10 +84,10 @@ async function disconnectConnection(req, res) {
 
 function buildPopupPage(message) {
   const payload = JSON.stringify(message).replace(/</g, "\\u003c");
-  const heading = message.type === "google-calendar-connected"
-    ? "Google Calendar connected"
-    : "Google Calendar connection failed";
-  const detail = message.type === "google-calendar-connected"
+  const name = message.type.startsWith("outlook") ? "Outlook Calendar" : "Google Calendar";
+  const ok = message.type.endsWith("-connected");
+  const heading = ok ? `${name} connected` : `${name} connection failed`;
+  const detail = ok
     ? "You can close this window."
     : escapeHtml(message.message || "");
 
@@ -120,5 +137,6 @@ module.exports = {
   listConnections,
   getGoogleAuthUrl,
   handleGoogleCallback,
+  handleOutlookCallback,
   disconnectConnection,
 };

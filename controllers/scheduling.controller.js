@@ -1,4 +1,6 @@
 const googleCalendar = require("../services/googleCalendar.service");
+const outlookCalendar = require("../services/outlookCalendar.service");
+const calendarConnections = require("../services/calendarConnections.service");
 const scheduling = require("../services/sdr/scheduling.service");
 
 function sendError(res, error, fallback) {
@@ -22,12 +24,17 @@ module.exports = {
   getAvailability: route("Unable to load availability", (req) => scheduling.getAvailability(req.workspaceId, req.user.id)),
   saveAvailability: route("Unable to save availability", (req) => scheduling.saveAvailability(req.workspaceId, req.user.id, req.body || {})),
   getCalendar: route("Unable to load the calendar connection", async (req) => ({
-    connection: await googleCalendar.getUserConnectionStatus(req.workspaceId, req.user.id),
+    connection: await calendarConnections.getUserConnectionStatus(req.workspaceId, req.user.id),
     googleConfigured: googleConfigured(),
+    outlookConfigured: outlookCalendar.isConfigured(),
   })),
   connectUrl: route("Unable to start the Google connection", async (req) => {
     if (!googleConfigured()) throw Object.assign(new Error("Google Calendar is not set up on this server yet."), { statusCode: 503 });
     return { url: await googleCalendar.getUserAuthUrl(req.workspaceId, req.user.id) };
   }),
-  disconnect: route("Unable to disconnect the calendar", (req) => googleCalendar.disconnectForUser(req.workspaceId, req.user.id)),
+  connectOutlookUrl: route("Unable to start the Outlook connection", async (req) => {
+    if (!outlookCalendar.isConfigured()) throw Object.assign(new Error("Outlook Calendar is not set up on this server yet."), { statusCode: 503 });
+    return { url: outlookCalendar.getUserAuthUrl(req.workspaceId, req.user.id) };
+  }),
+  disconnect: route("Unable to disconnect the calendar", (req) => calendarConnections.disconnectForUser(req.workspaceId, req.user.id)),
 };
