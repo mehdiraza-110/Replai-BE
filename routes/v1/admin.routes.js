@@ -34,6 +34,7 @@ router.get('/users', admin.listUsers);
 router.patch('/users/:id', admin.updateUser);
 
 router.get('/analytics', admin.analytics);
+router.get('/analytics/emails-sent', admin.emailsSent);
 
 router.use('/warmnet', require('./warmnet.routes'));
 

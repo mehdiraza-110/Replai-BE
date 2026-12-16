@@ -392,6 +392,46 @@ const adminService = {
     ]);
     return { days, totals: totals.rows[0], series: series.rows, byWorkspace: byWs.rows };
   },
+
+  // Emails sent per workspace between two UTC days (inclusive), plus the per-day breakdown for each workspace, so an
+  // external dashboard can show "sent by week / by date" per client. Days with no sends are returned as 0.
+  async emailsSent(query = {}) {
+    const DAY = /^\d{4}-\d{2}-\d{2}$/;
+    const today = new Date().toISOString().slice(0, 10);
+    const to = query.to || today;
+    const from = query.from || new Date(Date.parse(`${to}T00:00:00Z`) - 6 * 864e5).toISOString().slice(0, 10);
+    if (!DAY.test(from) || !DAY.test(to) || Number.isNaN(Date.parse(`${from}T00:00:00Z`)) || Number.isNaN(Date.parse(`${to}T00:00:00Z`))) {
+      throw new WorkspaceError("from and to must be dates like 2026-12-31.", 400);
+    }
+    if (from > to) throw new WorkspaceError("from must be on or before to.", 400);
+    if ((Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 864e5 > 730) throw new WorkspaceError("Pick a range of two years or less.", 400);
+
+    const { rows } = await db.query(
+      `WITH bounds AS (SELECT ($1::date)::timestamp AT TIME ZONE 'UTC' AS start_at, (($2::date) + 1)::timestamp AT TIME ZONE 'UTC' AS end_at),
+       days AS (SELECT generate_series($1::date, $2::date, INTERVAL '1 day')::date AS day),
+       sent AS (SELECT m.workspace_id, (m.created_at AT TIME ZONE 'UTC')::date AS day,
+                       COUNT(*) FILTER (WHERE m.direction = 'outbound')::int AS sent,
+                       COUNT(*) FILTER (WHERE m.direction = 'inbound')::int AS replies
+                FROM messages m, bounds b
+                WHERE m.created_at >= b.start_at AND m.created_at < b.end_at GROUP BY 1, 2)
+       SELECT w.id AS "workspaceId", w.name, to_char(d.day, 'YYYY-MM-DD') AS date,
+              COALESCE(s.sent, 0) AS "emailsSent", COALESCE(s.replies, 0) AS "repliesReceived"
+       FROM workspaces w CROSS JOIN days d
+       LEFT JOIN sent s ON s.workspace_id = w.id AND s.day = d.day
+       WHERE w.is_deleted = FALSE ORDER BY w.id, d.day`,
+      [from, to],
+    );
+    const byWs = new Map();
+    for (const r of rows) {
+      if (!byWs.has(r.workspaceId)) byWs.set(r.workspaceId, { workspaceId: r.workspaceId, name: r.name, emailsSent: 0, repliesReceived: 0, daily: [] });
+      const w = byWs.get(r.workspaceId);
+      w.emailsSent += r.emailsSent;
+      w.repliesReceived += r.repliesReceived;
+      w.daily.push({ date: r.date, emailsSent: r.emailsSent, repliesReceived: r.repliesReceived });
+    }
+    const workspaces = [...byWs.values()].sort((a, b) => b.emailsSent - a.emailsSent || a.workspaceId - b.workspaceId);
+    return { from, to, totalEmailsSent: workspaces.reduce((s, w) => s + w.emailsSent, 0), workspaces };
+  },
 };
 
 module.exports = adminService;

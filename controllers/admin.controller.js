@@ -66,6 +66,7 @@ module.exports = {
 
   infraHealth: handle("We couldn't check the mail server's identity. Please try again.", 200, null, () => require("../services/infraHealth.service").check()),
   analytics: handle("We couldn't load analytics. Please try again.", 200, null, (req) => adminService.analytics(req.query)),
+  emailsSent: handle("We couldn't load emails sent. Please try again.", 200, null, (req) => adminService.emailsSent(req.query)),
 
   listOrders: handle("We couldn't load order requests. Please try again.", 200, null, (req) => adminOrderService.list(req.query)),
   countOrders: handle("We couldn't load the order counts. Please try again.", 200, null, () => adminOrderService.count()),
