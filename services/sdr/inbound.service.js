@@ -32,10 +32,11 @@ function prospectNameOf(lead, fromAddress) {
  * Runs once per thread, the first time interest reaches "high": tells the workspace admins (and the all-workspaces
  * people) by email, SMS and in-app, then fires the positive-reply webhook. Never throws.
  */
-async function maybeNotifyPositive({ workspaceId, previousInterest, interest, payload, reply = "" }) {
+async function maybeNotifyPositive({ workspaceId, previousInterest, interest, payload, reply = "", campaignId = null }) {
   if (RANK[interest] < POSITIVE_RANK || RANK[previousInterest || "none"] >= POSITIVE_RANK) return;
   await leadAlert.notifyPositiveLead({
     workspaceId,
+    campaignId,
     leadKey: `native:${payload.mailboxId}:${payload.threadId}`,
     leadName: payload.prospect?.name,
     leadEmail: payload.prospect?.email,
@@ -108,6 +109,7 @@ class SdrInboundService {
       interest: patch.interest || existing?.interest || "none",
       payload: { threadId, mailboxId, prospect: { name: prospectNameOf(lead, fromAddress), email: fromAddress }, subject },
       reply: body,
+      campaignId: lead?.campaign_id || null,
     });
     return { classification: result, previous: existing };
   }
@@ -329,6 +331,7 @@ class SdrInboundService {
       interest: generated.interest,
       payload: { threadId: inbound.thread_id, mailboxId: inbound.mailbox_id, prospect: { name, email: inbound.from_address }, subject: inbound.subject },
       reply: inbound.body_text || inbound.body || "",
+      campaignId: campaign?.id || null,
     });
 
     if (!generated.shouldReply || !generated.reply) return { status: "NoReply", reason: generated.escalate ? "escalated" : "model_declined", generated };
