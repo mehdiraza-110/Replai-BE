@@ -186,6 +186,9 @@ class GhlService {
     if (useServerKey && !serverKeyAllowed(workspaceId)) {
       throw httpError(403, "The shared GHL key is not enabled for this workspace");
     }
+    // mode "agency": the key sees many sub-accounts, so the company id is required and no single location is pinned.
+    const agencyMode = data.mode === "agency";
+    if (agencyMode && !companyId) throw httpError(400, "Agency company ID is required for an agency connection");
     const existing = await getActiveIntegration(workspaceId);
     if (!useServerKey && !apiKey && !existing?.api_key_encrypted) throw httpError(400, "GHL private integration key is required");
 
@@ -218,7 +221,11 @@ class GhlService {
       durationMs: Date.now() - startedAt, createdBy: data.createdBy, metadata: { useServerKey, hasCompanyId: Boolean(companyId) },
     });
     const locationId = cleanString(data.locationId);
-    if (locationId) {
+    if (agencyMode) {
+      // Switching from a sub-account key: forget the old single location so sub-accounts are listed from the agency.
+      const r = await db.query(`UPDATE ghl_integrations SET location_id = NULL, location_name = NULL, updated_at = NOW() WHERE id = $1 RETURNING *`, [row.id]);
+      row = r.rows[0];
+    } else if (locationId) {
       // Location-level key: there is exactly one sub-account, so it is the destination.
       const r = await db.query(`UPDATE ghl_integrations SET location_id = $1, updated_at = NOW() WHERE id = $2 RETURNING *`, [locationId, row.id]);
       row = r.rows[0];
@@ -246,7 +253,71 @@ class GhlService {
       }
     }
     const selected = new Set((integration.target_locations || []).map((l) => l.id));
-    return locations.map((l) => ({ ...l, selected: selected.has(l.id) }));
+    return locations.map((l) => ({ ...l, selected: selected.has(l.id), tokenConfigured: Boolean(integration.location_tokens?.[l.id]) }));
+  }
+
+  /**
+   * Pipelines and stages of one sub-account, for the pickers. The location must be one this workspace's key can see
+   * (so a shared agency key can never be used to browse someone else's sub-accounts).
+   */
+  async listPipelines(workspaceId, locationId) {
+    const id = cleanString(locationId);
+    if (!id) throw httpError(400, "Location is required");
+    const integration = await getActiveIntegration(workspaceId);
+    if (!integration) throw httpError(400, "Connect GHL first");
+    const known = new Set([integration.location_id, ...(integration.target_locations || []).map((t) => t.id)].filter(Boolean));
+    if (!known.has(id) && !(await this.listLocations(workspaceId)).some((l) => l.id === id)) {
+      throw httpError(404, "That GHL location is not available to this workspace");
+    }
+    try {
+      return await fetchPipelines(locationKey(integration, id), id);
+    } catch (error) {
+      if (error.statusCode === 401 || error.statusCode === 403) {
+        throw httpError(400, integration.location_tokens?.[id]
+          ? `GHL refused this sub-account's token: "${String(error.message).replace(/\d{3,}/g, "…")}". It needs the opportunities.readonly scope.`
+          : "Add this sub-account's own token below. The agency token can list sub-accounts but cannot read their pipelines.");
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Stores a sub-account's own token (created inside that sub-account under Settings > Private Integrations). The token is
+   * tried against the pipelines endpoint first, so a token that cannot work is never saved. Returns the pipelines it can see.
+   */
+  async saveLocationToken(workspaceId, locationId, token) {
+    const id = cleanString(locationId);
+    const value = cleanString(token);
+    if (!id) throw httpError(400, "Location is required");
+    if (!value) throw httpError(400, "Paste this sub-account's private integration token");
+    const integration = await getActiveIntegration(workspaceId);
+    if (!integration) throw httpError(400, "Connect GHL first");
+    if (!(await this.listLocations(workspaceId)).some((l) => l.id === id)) throw httpError(404, "That GHL location is not available to this workspace");
+    let pipelines;
+    try {
+      pipelines = await fetchPipelines(value, id);
+    } catch (error) {
+      if (error.statusCode === 401 || error.statusCode === 403 || error.statusCode === 422) {
+        throw httpError(400, `GHL did not accept this token for the sub-account: "${String(error.message).replace(/\d{3,}/g, "…")}". Create it inside that sub-account with the opportunities and contacts scopes.`);
+      }
+      throw error;
+    }
+    const tokens = { ...(integration.location_tokens || {}), [id]: encryptToken(value) };
+    const result = await db.query(`UPDATE ghl_integrations SET location_tokens = $1::jsonb, updated_at = NOW() WHERE id = $2 AND workspace_id = $3 RETURNING *`, [JSON.stringify(tokens), integration.id, workspaceId]);
+    return { connection: mapIntegrationRow(result.rows[0]), pipelines };
+  }
+
+  /**
+   * Validates a campaign's destination and returns what to store. The location must already be one of the workspace's
+   * selected sub-accounts; pipeline and stage must exist in it right now. Names are re-read from GHL.
+   */
+  async resolveCampaignMapping(workspaceId, { locationId, pipelineId, stageId } = {}) {
+    const integration = await getActiveIntegration(workspaceId);
+    if (!integration) throw httpError(400, "Connect GHL first");
+    const target = (integration.target_locations || []).find((t) => t.id === cleanString(locationId));
+    if (!target) throw httpError(400, "Choose one of the GHL sub-accounts selected under Integrations");
+    const found = await findPipelineStage(locationKey(integration, target.id), target.id, cleanString(pipelineId), cleanString(stageId));
+    return { locationId: target.id, locationName: target.name || target.id, pipelineId: found.pipeline.id, pipelineName: found.pipeline.name, stageId: found.stage.id, stageName: found.stage.name };
   }
 
   /** Chooses which sub-accounts receive leads. Names are re-read from GHL so the client cannot inject ids it cannot see. */
@@ -260,11 +331,10 @@ class GhlService {
     if (unknown.length) throw httpError(400, `Unknown GHL location(s): ${unknown.join(", ")}`);
     const targets = ids.map((id) => ({ id, name: byId.get(id).name || id }));
     // Optional per-location opportunity pipeline: { [locationId]: { pipelineId, stageId } }. Names are re-read from GHL.
-    const apiKey = resolveApiKey(integration);
     for (const t of targets) {
       const want = pipelines && pipelines[t.id];
       if (!want) continue;
-      const found = await findPipelineStage(apiKey, t.id, cleanString(want.pipelineId), cleanString(want.stageId));
+      const found = await findPipelineStage(locationKey(integration, t.id), t.id, cleanString(want.pipelineId), cleanString(want.stageId));
       t.pipelineId = found.pipeline.id;
       t.pipelineName = found.pipeline.name;
       t.stageId = found.stage.id;
@@ -287,15 +357,22 @@ class GhlService {
    * Pushes a positive lead into every selected GHL sub-account: upserts the contact (tagged), then adds a note with
    * the reply. Per-location failures are isolated. Never throws.
    */
-  async pushPositiveLead({ workspaceId, leadEmail, leadName, campaignName, subject, reply, source }) {
+  async pushPositiveLead({ workspaceId, leadEmail, leadName, campaignName, subject, reply, source, campaignId = null }) {
     try {
       const email = cleanString(leadEmail);
       if (!workspaceId || !email) return { pushed: 0, reason: "missing_ids" };
       const integration = await getActiveIntegration(workspaceId);
-      const targets = integration?.target_locations || [];
+      let targets = integration?.target_locations || [];
       if (!integration || !integration.push_positive_leads || !targets.length) return { pushed: 0, reason: "no_targets" };
 
-      const apiKey = resolveApiKey(integration);
+      // A campaign with its own destination sends its leads only there (never to the workspace's other sub-accounts).
+      const mapping = campaignId ? await getCampaignMapping(workspaceId, campaignId) : null;
+      if (mapping) {
+        const selected = targets.find((t) => t.id === mapping.ghl_location_id);
+        if (!selected) return { pushed: 0, reason: "mapped_location_not_selected" };
+        targets = [{ id: selected.id, name: selected.name, pipelineId: mapping.ghl_pipeline_id, pipelineName: mapping.ghl_pipeline_name, stageId: mapping.ghl_stage_id, stageName: mapping.ghl_stage_name }];
+      }
+
       const name = cleanString(leadName);
       const [firstName, ...rest] = (name && name !== email ? name : "").split(/\s+/).filter(Boolean);
       const tags = ["sendvybe", "positive-reply", ...(cleanString(campaignName) ? [cleanString(campaignName).slice(0, 60)] : [])];
@@ -311,6 +388,7 @@ class GhlService {
       for (const target of targets) {
         const startedAt = Date.now();
         try {
+          const apiKey = locationKey(integration, target.id);
           const contact = await ghlRequest("/contacts/upsert", apiKey, {
             method: "POST",
             body: {
@@ -376,7 +454,7 @@ class GhlService {
     }
 
     try {
-      const apiKey = resolveApiKey(integration);
+      const apiKey = locationKey(integration, integration.location_id);
       const contact = await ghlRequest("/contacts/upsert", apiKey, {
         method: "POST",
         body: {
@@ -500,6 +578,32 @@ async function ghlRequest(path, apiKey, options = {}) {
   }
 }
 
+/** The campaign's saved GHL destination, or null. Scoped to the workspace, so another tenant's campaign id finds nothing. */
+async function getCampaignMapping(workspaceId, campaignId) {
+  const id = Number(campaignId);
+  if (!Number.isInteger(id)) return null;
+  const { rows } = await db.query(
+    `SELECT ghl_location_id, ghl_pipeline_id, ghl_pipeline_name, ghl_stage_id, ghl_stage_name
+       FROM campaigns WHERE id = $1 AND workspace_id = $2 AND is_deleted = FALSE`,
+    [id, workspaceId]
+  );
+  const row = rows[0];
+  return row && row.ghl_location_id && row.ghl_pipeline_id && row.ghl_stage_id ? row : null;
+}
+
+/** A location's pipelines as [{ id, name, stages: [{ id, name }] }] in the order GHL shows them. */
+async function fetchPipelines(apiKey, locationId) {
+  const data = await ghlRequest(`/opportunities/pipelines?locationId=${encodeURIComponent(locationId)}`, apiKey);
+  return (Array.isArray(data?.pipelines) ? data.pipelines : []).map((p) => ({
+    id: String(p.id),
+    name: cleanString(p.name) || "Untitled pipeline",
+    stages: (Array.isArray(p.stages) ? p.stages : [])
+      .map((st, index) => ({ id: String(st.id), name: cleanString(st.name) || "Untitled stage", position: Number.isFinite(Number(st.position)) ? Number(st.position) : index }))
+      .sort((a, b) => a.position - b.position)
+      .map(({ id, name }) => ({ id, name })),
+  }));
+}
+
 /** Reads a location's pipelines and returns the named pipeline + stage, or throws a 400 the UI can show. */
 async function findPipelineStage(apiKey, locationId, pipelineId, stageId) {
   if (!pipelineId || !stageId) throw httpError(400, "Choose both a pipeline and a stage");
@@ -596,7 +700,7 @@ function mapIntegrationRow(row) {
     authType: row.auth_type || "private_key",
     companyId: row.company_id || "",
     useServerKey: Boolean(row.use_server_key),
-    targetLocations: row.target_locations || [],
+    targetLocations: (row.target_locations || []).map((t) => ({ ...t, tokenConfigured: Boolean(row.location_tokens?.[t.id]) })),
     pushPositiveLeads: row.push_positive_leads !== false,
     connectionStatus: row.connection_status,
     apiStatus: row.api_status,
@@ -629,6 +733,22 @@ function buildDisconnectedState() {
     lastError: null,
     updatedAt: null,
   };
+}
+
+/** The key to use inside one sub-account: its own token when saved, else the workspace key. */
+function locationKey(integration, locationId) {
+  const own = locationId && integration.location_tokens?.[locationId];
+  return own ? decryptToken(own) : resolveApiKey(integration);
+}
+
+function encryptToken(value) {
+  const { encrypted, iv, tag } = encrypt(value);
+  return `${iv}.${tag}.${encrypted}`;
+}
+
+function decryptToken(packed) {
+  const [iv, tag, encrypted] = String(packed).split(".");
+  return decrypt({ api_key_iv: iv, api_key_tag: tag, api_key_encrypted: encrypted });
 }
 
 function encrypt(value) {
