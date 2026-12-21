@@ -111,6 +111,8 @@ router.use('/admin', require('../../middlewares/superAdmin.middleware'), adminRo
 // Public by design: unsubscribe links (signed token) and provider webhooks (own secret / signature).
 router.use('/unsubscribe', unsubscribeRoutes);
 router.use('/postal', postalRoutes);
+// Backend-only API for the inboxes beyond the per-domain cap. Key-protected (X-Blacked-Key), deliberately undocumented and not used by any UI.
+router.use('/internal/blacked-mailboxes', require('../../middlewares/blackedKey.middleware'), require('./blacked.routes'));
 
 
 module.exports = router;

@@ -147,7 +147,7 @@ class CampaignInsightsService {
       db.query(
         `SELECT m.id, m.email, COUNT(*) FILTER (WHERE cl.status IN ('Sent', 'Replied', 'Bounced'))::int AS sent, COUNT(*) FILTER (WHERE cl.status = 'Bounced')::int AS bounced,
                 COUNT(*) FILTER (WHERE cl.status = 'Replied')::int AS replied
-         FROM campaign_leads cl JOIN mailboxes m ON m.id = cl.mailbox_id
+         FROM campaign_leads cl JOIN mailboxes m ON m.id = cl.mailbox_id AND m.is_blacked = FALSE
          WHERE cl.campaign_id = $1 AND cl.workspace_id = $2 GROUP BY m.id, m.email ORDER BY sent DESC, m.email LIMIT 50`,
         [id, workspaceId]
       ),

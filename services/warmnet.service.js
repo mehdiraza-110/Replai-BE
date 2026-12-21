@@ -1,4 +1,5 @@
 const db = require("../config/db.config");
+const { MAX_MAILBOXES_PER_DOMAIN } = require("../utils/mailboxCap.util");
 const engine = require("./warmnetEngine.service");
 const seedService = require("./warmnetSeed.service");
 const ipService = require("./warmnetIp.service");
@@ -401,7 +402,7 @@ class WarmnetService {
     const list = Array.isArray(input.domains) ? input.domains : [];
     if (!list.length) throw new WorkspaceError("Provide at least one domain.", 400);
     if (list.length > 150) throw new WorkspaceError("At most 150 domains at a time.", 400);
-    const perDomain = input.mailboxesPerDomain === 0 ? 0 : Math.min(10, Math.max(1, parseInt(input.mailboxesPerDomain, 10) || 5));
+    const perDomain = input.mailboxesPerDomain === 0 ? 0 : Math.min(MAX_MAILBOXES_PER_DOMAIN, Math.max(1, parseInt(input.mailboxesPerDomain, 10) || MAX_MAILBOXES_PER_DOMAIN));
     let workspaceId = parseInt(input.workspaceId, 10) || null;
     if (!workspaceId) {
       const { rows } = await db.query(`SELECT id FROM workspaces WHERE slug = $1 AND is_deleted = FALSE`, [PLATFORM_SLUG]);
@@ -466,7 +467,7 @@ class WarmnetService {
         await client.query(`INSERT INTO warmnet_domains (domain_id, ip_id) VALUES ($1, $2)`, [domainId, ipId]);
 
         // An explicit mailbox list (moving existing inboxes over) wins over generated names.
-        const given = Array.isArray(item.mailboxes) ? item.mailboxes.filter((m) => /^[a-z0-9._-]{1,64}$/i.test(String(m?.localPart || ""))).slice(0, 10) : [];
+        const given = Array.isArray(item.mailboxes) ? item.mailboxes.filter((m) => /^[a-z0-9._-]{1,64}$/i.test(String(m?.localPart || ""))).slice(0, MAX_MAILBOXES_PER_DOMAIN) : [];
         const people = given.length ? given.map((m) => ({ localPart: String(m.localPart).toLowerCase(), displayName: String(m.displayName || m.localPart).trim() })) : generatePeople(perDomain, used);
         const startState = input.initialState === "ready" ? "ready" : input.autoStart ? "warming" : "queued";
         const mailboxIds = [];
@@ -507,7 +508,7 @@ class WarmnetService {
     const domainId = parseInt(input.domainId, 10);
     const count = parseInt(input.count, 10);
     if (!Number.isInteger(domainId) || domainId < 1) throw new WorkspaceError("That domain could not be found.", 404);
-    if (!Number.isInteger(count) || count < 1 || count > 10) throw new WorkspaceError("Choose between 1 and 10 inboxes to add.", 400);
+    if (!Number.isInteger(count) || count < 1 || count > MAX_MAILBOXES_PER_DOMAIN) throw new WorkspaceError(`Choose between 1 and ${MAX_MAILBOXES_PER_DOMAIN} inboxes to add.`, 400);
 
     const client = await db.getClient();
     try {
@@ -522,7 +523,7 @@ class WarmnetService {
       if (dom.provider !== "Postal") throw new WorkspaceError("Inboxes can only be added to domains on our own mail server.", 409);
 
       const { rows: have } = await client.query(`SELECT email FROM mailboxes WHERE domain_id = $1 AND is_deleted = FALSE`, [domainId]);
-      if (have.length + count > 10) throw new WorkspaceError(`A domain holds at most 10 inboxes; ${dom.domain} already has ${have.length}.`, 409);
+      if (have.length + count > MAX_MAILBOXES_PER_DOMAIN) throw new WorkspaceError(`A domain holds at most ${MAX_MAILBOXES_PER_DOMAIN} inboxes; ${dom.domain} already has ${have.length}.`, 409);
 
       const used = new Set();
       const { rows: names } = await client.query(`SELECT display_name FROM mailboxes WHERE workspace_id = $1 AND display_name IS NOT NULL`, [dom.workspace_id]);
@@ -572,7 +573,7 @@ class WarmnetService {
     params.push(limit, offset);
     const { rows } = await db.query(
       `SELECT x.*, m.email AS mailbox_email, s.email AS seed_email
-       FROM warmnet_messages x JOIN mailboxes m ON m.id = x.mailbox_id JOIN warmnet_seeds s ON s.id = x.seed_id
+       FROM warmnet_messages x JOIN mailboxes m ON m.id = x.mailbox_id AND m.is_blacked = FALSE JOIN warmnet_seeds s ON s.id = x.seed_id
        WHERE ${where.join(" AND ")} ORDER BY x.sent_at DESC, x.id DESC LIMIT $${params.length - 1} OFFSET $${params.length}`,
       params
     );

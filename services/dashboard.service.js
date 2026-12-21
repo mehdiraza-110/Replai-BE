@@ -22,7 +22,7 @@ const counters = {
 const snapshots = {
   open_tasks: `SELECT COUNT(*)::int AS n FROM crm_tasks WHERE workspace_id = $1 AND status = 'open' AND $2::int > 0`,
   overdue_tasks: `SELECT COUNT(*)::int AS n FROM crm_tasks WHERE workspace_id = $1 AND status = 'open' AND due_at < NOW() AND $2::int > 0`,
-  active_inboxes: `SELECT COUNT(*)::int AS n FROM mailboxes WHERE workspace_id = $1 AND status = 'Active' AND $2::int > 0`,
+  active_inboxes: `SELECT COUNT(*)::int AS n FROM mailboxes WHERE workspace_id = $1 AND is_deleted = FALSE AND status = 'Active' AND $2::int > 0`,
   pipeline_value: `SELECT COALESCE(SUM(value), 0)::float AS n FROM crm_deals WHERE workspace_id = $1 AND stage NOT IN ('won','lost') AND $2::int > 0`,
   deals_won: `SELECT COALESCE(SUM(value), 0)::float AS n FROM crm_deals WHERE workspace_id = $1 AND stage = 'won' AND $2::int > 0`,
 };

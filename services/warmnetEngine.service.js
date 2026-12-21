@@ -280,7 +280,7 @@ class WarmnetEngineService {
   async sendSeedReplies() {
     const { rows } = await db.query(
       `SELECT wm.id, wm.rfc_message_id, wm.subject, wm.thread_key, wm.mailbox_id, wm.seed_id, mb.email AS mailbox_email
-       FROM warmnet_messages wm JOIN mailboxes mb ON mb.id = wm.mailbox_id
+       FROM warmnet_messages wm JOIN mailboxes mb ON mb.id = wm.mailbox_id AND mb.is_deleted = FALSE
        WHERE wm.direction = 'to_seed' AND wm.status = 'sent' AND wm.replied_at IS NULL AND wm.reply_due_at IS NOT NULL AND wm.reply_due_at <= NOW()
        ORDER BY wm.reply_due_at LIMIT 40`
     );

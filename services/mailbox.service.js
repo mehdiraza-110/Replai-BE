@@ -1,5 +1,6 @@
 const db = require("../config/db.config");
 const quota = require("./quota.service");
+const { MAX_MAILBOXES_PER_DOMAIN } = require("../utils/mailboxCap.util");
 
 const LOCAL_PART_PATTERN = /^[a-z0-9](?:[a-z0-9._+-]{0,62}[a-z0-9])?$/i;
 
@@ -127,6 +128,13 @@ class MailboxService {
     const domainRow = domainRows[0];
     if (!domainRow) {
       throw Object.assign(new Error(`Domain ${domainName} hasn't been onboarded yet`), { statusCode: 404 });
+    }
+
+    // A domain holds at most MAX_MAILBOXES_PER_DOMAIN inboxes (hidden "blacked" ones are not counted, they are not visible anywhere).
+    const requested = new Set((localParts || []).map((p) => String(p || "").trim().toLowerCase()).filter(Boolean)).size;
+    const { rows: haveRows } = await db.query(`SELECT COUNT(*)::int AS n FROM mailboxes WHERE domain_id = $1 AND is_deleted = FALSE`, [domainRow.id]);
+    if (haveRows[0].n + requested > MAX_MAILBOXES_PER_DOMAIN) {
+      throw Object.assign(new Error(`A domain holds at most ${MAX_MAILBOXES_PER_DOMAIN} inboxes; ${domainName} already has ${haveRows[0].n}.`), { statusCode: 409 });
     }
 
     // Maildoso-managed domains create real, billable mailboxes at Maildoso (cost-confirmed).

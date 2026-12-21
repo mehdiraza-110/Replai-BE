@@ -40,7 +40,7 @@ class InboxService {
         mb.email AS mailbox_email, mb.display_name AS mailbox_display_name,
         c.name AS campaign_name
       FROM messages m
-      JOIN mailboxes mb ON mb.id = m.mailbox_id AND mb.workspace_id = m.workspace_id
+      JOIN mailboxes mb ON mb.id = m.mailbox_id AND mb.workspace_id = m.workspace_id AND mb.is_blacked = FALSE
       LEFT JOIN campaigns c ON c.id = m.campaign_id AND c.workspace_id = m.workspace_id
       WHERE m.workspace_id = $1
       ORDER BY m.mailbox_id, m.thread_id, m.created_at DESC
