@@ -78,7 +78,7 @@ class WarmnetService {
     const settings = await engine.getSettings();
     const local = engine.localParts(settings.timezone);
     const [states, seeds, today, placement, mbRows, ips, domains, tick, replies] = await Promise.all([
-      db.query(`SELECT state, COUNT(*) AS n FROM warmnet_mailboxes GROUP BY state`),
+      db.query(`SELECT wm.state, COUNT(*) AS n FROM warmnet_mailboxes wm JOIN mailboxes m ON m.id = wm.mailbox_id AND m.is_deleted = FALSE GROUP BY wm.state`),
       db.query(`SELECT status, COUNT(*) AS n, COALESCE(SUM(daily_receive_cap), 0) AS cap FROM warmnet_seeds GROUP BY status`),
       db.query(
         `SELECT COUNT(*) FILTER (WHERE direction = 'to_seed' AND status = 'sent') AS sent,

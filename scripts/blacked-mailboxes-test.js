@@ -74,6 +74,14 @@ const stamp = Date.now();
     const out = await mailboxService.listMailboxes({ workspaceId: ws, domainId: dom, limit: 100 });
     assert.equal(out.pagination?.total ?? out.total ?? out.items?.length ?? out.data?.length, 4);
   });
+  await check("the Deliverability overview does not count them", async () => {
+    const warmnet = require(`${BE}/services/warmnet.service`);
+    const o = await warmnet.overview();
+    const visible = Number((await db.query(`SELECT COUNT(*) AS n FROM warmnet_mailboxes wm JOIN mailboxes m ON m.id = wm.mailbox_id AND m.is_deleted = FALSE`)).rows[0].n);
+    assert.equal(o.mailboxTotal, visible);
+    const hiddenPaused = Number((await db.query(`SELECT COUNT(*) AS n FROM warmnet_mailboxes wm JOIN mailboxes m ON m.id = wm.mailbox_id WHERE m.is_blacked AND wm.state = 'paused'`)).rows[0].n);
+    assert(hiddenPaused >= 2 && o.mailboxes.paused <= visible);
+  });
   await check("hiding twice changes nothing", async () => { assert.equal((await blacked.hide(hideIds)).hidden, 0); });
 
   console.log("[3] the cap on creating inboxes");
