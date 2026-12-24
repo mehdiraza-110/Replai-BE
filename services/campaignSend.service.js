@@ -36,6 +36,20 @@ class CampaignSendService {
    * pending leads through the mailboxes assigned to that campaign.
    */
   async runTick() {
+    // A tick can outlast the cron interval, and two at once would pick up the same Pending lead and email it twice.
+    if (this.tickRunning) {
+      console.warn("Campaign send engine: previous tick is still running, skipping this one");
+      return [];
+    }
+    this.tickRunning = true;
+    try {
+      return await this.processCampaigns();
+    } finally {
+      this.tickRunning = false;
+    }
+  }
+
+  async processCampaigns() {
     const { rows: campaigns } = await db.query(
       `SELECT * FROM campaigns WHERE status = 'Active' AND is_deleted = FALSE`
     );
@@ -178,15 +192,21 @@ class CampaignSendService {
     }
 
     const { rows } = await db.query(
-      `SELECT m.*, d.status AS domain_status, w.ip_id,
+      // Per-IP totals are computed once for the whole query: as a per-mailbox subquery this took seconds and saturated the CPU.
+      `WITH ip_totals AS MATERIALIZED (
+         SELECT w2.ip_id, SUM(m2.sent_today + m2.market_sent_today) AS sent
+           FROM mailboxes m2 JOIN warmnet_domains w2 ON w2.domain_id = m2.domain_id
+          WHERE m2.is_deleted = FALSE
+          GROUP BY w2.ip_id
+       )
+       SELECT m.*, d.status AS domain_status, w.ip_id,
               GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (NOW() - ip.created_at)) / 86400))::int AS ip_age_days,
-              (SELECT COALESCE(SUM(m2.sent_today + m2.market_sent_today), 0)
-                 FROM mailboxes m2 JOIN warmnet_domains w2 ON w2.domain_id = m2.domain_id
-                WHERE w2.ip_id = w.ip_id AND m2.is_deleted = FALSE)::int AS ip_sent_today
+              COALESCE(t.sent, 0)::int AS ip_sent_today
        FROM mailboxes m
        JOIN domains d ON d.id = m.domain_id AND d.is_deleted = FALSE AND d.workspace_id = m.workspace_id
        LEFT JOIN warmnet_domains w ON w.domain_id = d.id
        LEFT JOIN warmnet_ips ip ON ip.id = w.ip_id
+       LEFT JOIN ip_totals t ON t.ip_id = w.ip_id
        WHERE m.is_deleted = FALSE
          AND m.workspace_id = $1
          AND m.status = 'Active'
