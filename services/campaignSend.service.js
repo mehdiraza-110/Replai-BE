@@ -104,6 +104,8 @@ class CampaignSendService {
     // Emails already sent from each sending IP during this tick, on top of what the database counted when the tick began.
     const ipSentThisTick = new Map();
     const ipRunSent = this.runIpSent || new Map();
+    // Once the campaign has no Pending lead left, later mailboxes don't ask again (they may still owe follow-ups).
+    let noPendingLeads = false;
     for (const mailbox of mailboxes) {
       // A campaign deleted/paused while this tick was running must stop sending right away.
       if (!campaign.is_warmup) {
@@ -155,7 +157,9 @@ class CampaignSendService {
         if (batchSize <= 0) continue;
       }
 
+      if (noPendingLeads) continue;
       const leads = await this.getPendingLeads(campaign.id, batchSize);
+      noPendingLeads = leads.length === 0;
       for (const lead of leads) {
         const outcome = await this.sendToLead(campaign, mailbox, lead);
         if (outcome.reason === "email_limit_reached") return { campaignId: campaign.id, sent: sentCount, reason: "email_limit_reached" };

@@ -614,6 +614,7 @@ ALTER TABLE campaign_leads ADD COLUMN IF NOT EXISTS last_contacted_at TIMESTAMP;
 ALTER TABLE campaign_leads ADD COLUMN IF NOT EXISTS followup_retry_after TIMESTAMP;
 UPDATE campaign_leads SET last_contacted_at = sent_at WHERE last_contacted_at IS NULL AND sent_at IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_campaign_leads_followup_due ON campaign_leads(campaign_id, mailbox_id, last_contacted_at) WHERE status = 'Sent';
+CREATE INDEX IF NOT EXISTS idx_campaign_leads_pending ON campaign_leads(campaign_id, id) WHERE status = 'Pending';
 
 -- Postal (self-hosted, services/postalEvents.service.js) hard bounces suppress with source 'postal_bounce'.
 -- mailboxes.provider / domains.provider are free text, so 'postal' / 'Postal' need no DDL.
