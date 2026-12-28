@@ -15,6 +15,11 @@ const BLOCKLISTS = [
   { name: "SpamRats (spam)", zone: "spam.spamrats.com" },
 ];
 
+// UCEProtect L2 lists a provider's whole address range (all of Hetzner's 5.161.0.0/16) because of other customers'
+// mail. It is shown, but it does not mark our IP as dirty or stop its mailboxes: a replacement IP from the same
+// range would be listed too.
+const ADVISORY = new Set(["UCEProtect L2"]);
+
 const publicResolver = new dns.promises.Resolver({ timeout: 4000, tries: 2 });
 publicResolver.setServers(["8.8.8.8", "1.1.1.1"]);
 
@@ -61,7 +66,7 @@ async function checkIp(ip) {
     if (others[i] === "listed") listings.push(b.name);
     if (others[i] === "unchecked") unchecked.push(b.name);
   });
-  return { listings, unchecked, clean: listings.length === 0 };
+  return { listings, unchecked, clean: listings.every((name) => ADVISORY.has(name)) };
 }
 
 const iso = (v) => (v ? new Date(v).toISOString() : null);
