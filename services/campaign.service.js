@@ -5,6 +5,21 @@ const leadLibraryService = require("./leadLibrary.service");
 
 const { withOptOutFooter, stripOptOutFooter } = require("../utils/optOutFooter.util");
 
+// campaign_leads column widths. One over-long value in an uploaded file must not fail the whole insert, so it is cut to
+// fit (raw_data keeps the original row).
+const fit = (value, max) => (value ? String(value).slice(0, max) : null);
+function leadColumns(lead) {
+  return {
+    fullName: fit(lead.fullName, 220),
+    firstName: fit(lead.firstName, 120),
+    lastName: fit(lead.lastName, 120),
+    company: fit(lead.company, 220),
+    role: fit(lead.role, 180),
+    phone: fit(lead.phone, 60),
+    raw: lead.raw || {},
+  };
+}
+
 class CampaignService {
   async listCampaigns({ page = 1, limit = 10, search = "", workspaceId } = {}) {
     const pageNum = Math.max(1, Number.parseInt(page, 10) || 1);
@@ -125,18 +140,9 @@ class CampaignService {
     for (const lead of Array.isArray(leads) ? leads : []) {
       const isPlainString = typeof lead === "string";
       const email = String(isPlainString ? lead : lead?.email || "").trim().toLowerCase();
-      if (!email || seenEmails.has(email)) continue;
+      if (!email || email.length > 350 || seenEmails.has(email)) continue;
       seenEmails.add(email);
-      normalizedLeads.push({
-        email,
-        fullName: isPlainString ? null : lead.fullName || null,
-        firstName: isPlainString ? null : lead.firstName || null,
-        lastName: isPlainString ? null : lead.lastName || null,
-        company: isPlainString ? null : lead.company || null,
-        role: isPlainString ? null : lead.role || null,
-        phone: isPlainString ? null : lead.phone || null,
-        raw: isPlainString ? {} : lead.raw || {},
-      });
+      normalizedLeads.push({ email, ...leadColumns(isPlainString ? {} : lead) });
     }
     // Leads can come from an upload (`leads`), from the lead library (`leadSource`: whole lists and/or picked leads), or both.
     const libraryListIds = Array.isArray(leadSource?.listIds) ? leadSource.listIds : [];
@@ -490,18 +496,9 @@ class CampaignService {
     for (const lead of Array.isArray(leads) ? leads : []) {
       const isPlain = typeof lead === "string";
       const email = String(isPlain ? lead : lead?.email || "").trim().toLowerCase();
-      if (!email || seen.has(email)) continue;
+      if (!email || email.length > 350 || seen.has(email)) continue;
       seen.add(email);
-      uploaded.push({
-        email,
-        fullName: isPlain ? null : lead.fullName || null,
-        firstName: isPlain ? null : lead.firstName || null,
-        lastName: isPlain ? null : lead.lastName || null,
-        company: isPlain ? null : lead.company || null,
-        role: isPlain ? null : lead.role || null,
-        phone: isPlain ? null : lead.phone || null,
-        raw: isPlain ? {} : lead.raw || {},
-      });
+      uploaded.push({ email, ...leadColumns(isPlain ? {} : lead) });
     }
     const listIds = Array.isArray(leadSource?.listIds) ? leadSource.listIds : [];
     const contacts = leadSource?.contacts || null;
