@@ -1,4 +1,4 @@
--- 035 — Per-sub-account GoHighLevel tokens.
+-- 037 — Per-sub-account GoHighLevel tokens.
 -- An agency-level private integration can list sub-accounts but cannot read their pipelines or opportunities, so each
 -- selected sub-account may carry its own token: { "<locationId>": "<iv>.<tag>.<ciphertext>" } (AES-256-GCM, never returned by the API).
 -- Additive and idempotent.

@@ -1,4 +1,4 @@
--- 034 — Per-campaign GoHighLevel destination (sub-account + pipeline + stage).
+-- 036 — Per-campaign GoHighLevel destination (sub-account + pipeline + stage).
 -- A positive lead from a campaign that has a destination goes ONLY to that sub-account, as a contact plus an opportunity
 -- in that pipeline/stage. Campaigns without one keep using the workspace's selected sub-accounts (see 032).
 -- Additive and idempotent.
