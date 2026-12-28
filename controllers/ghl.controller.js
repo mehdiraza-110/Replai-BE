@@ -63,6 +63,24 @@ async function listLocations(req, res) {
   }
 }
 
+async function listPipelines(req, res) {
+  try {
+    const data = await ghlService.listPipelines(req.workspaceId, req.params.locationId);
+    res.status(200).json({ success: true, message: "GHL pipelines fetched successfully", data });
+  } catch (error) {
+    sendError(res, error, "Unable to fetch GHL pipelines");
+  }
+}
+
+async function saveLocationToken(req, res) {
+  try {
+    const data = await ghlService.saveLocationToken(req.workspaceId, req.params.locationId, req.body?.token);
+    res.status(200).json({ success: true, message: "Sub-account token saved successfully", data });
+  } catch (error) {
+    sendError(res, error, "Unable to save the sub-account token");
+  }
+}
+
 async function setTargets(req, res) {
   try {
     const data = await ghlService.setTargets(req.workspaceId, req.body || {});
@@ -88,4 +106,6 @@ module.exports = {
   saveAgency,
   listLocations,
   setTargets,
+  listPipelines,
+  saveLocationToken,
 };

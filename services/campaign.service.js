@@ -333,6 +333,9 @@ class CampaignService {
       timezone: campaign.timezone,
       aiAgentId: campaign.ai_agent_id,
       humanReviewRequired: campaign.human_review_required,
+      ghl: campaign.ghl_location_id && campaign.ghl_pipeline_id && campaign.ghl_stage_id
+        ? { locationId: campaign.ghl_location_id, locationName: campaign.ghl_location_name, pipelineId: campaign.ghl_pipeline_id, pipelineName: campaign.ghl_pipeline_name, stageId: campaign.ghl_stage_id, stageName: campaign.ghl_stage_name }
+        : null,
       sentTotal: campaign.sent_total,
       leadCounts,
     };
@@ -416,6 +419,18 @@ class CampaignService {
         if (!rows[0]) throw Object.assign(new Error("The selected AI agent was not found"), { statusCode: 404 });
       }
       set("ai_agent_id", changes.aiAgentId || null);
+    }
+
+    // GoHighLevel destination for this campaign's positive leads: { locationId, pipelineId, stageId }, or null to clear.
+    // Checked against this workspace's selected sub-accounts and the real pipelines before anything is saved.
+    if (has("ghl")) {
+      const columns = ["ghl_location_id", "ghl_location_name", "ghl_pipeline_id", "ghl_pipeline_name", "ghl_stage_id", "ghl_stage_name"];
+      if (changes.ghl) {
+        const m = await require("./ghl.service").resolveCampaignMapping(workspaceId, changes.ghl);
+        [m.locationId, m.locationName, m.pipelineId, m.pipelineName, m.stageId, m.stageName].forEach((value, i) => set(columns[i], value));
+      } else {
+        columns.forEach((column) => set(column, null));
+      }
     }
 
     const followUps = has("followUps")

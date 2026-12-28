@@ -78,6 +78,7 @@ async function claim(workspaceId, leadKey) {
 /**
  * @param {object} p
  * @param {number} p.workspaceId  app tenant id
+ * @param {number|string} [p.campaignId] native campaign the lead replied to (selects its GHL pipeline/stage)
  * @param {string} p.leadKey      stable id of the lead/thread, so a lead is announced once
  * @param {string} [p.leadName]
  * @param {string} p.leadEmail
@@ -95,7 +96,7 @@ async function notifyPositiveLead(p) {
     // Destination CRM: send the lead to the GoHighLevel sub-accounts this workspace selected. Independent of the
     // alert recipients below and never throws, so a GHL outage cannot hide the lead from the team.
     const ghl = await ghlService.pushPositiveLead({
-      workspaceId, leadEmail: p.leadEmail, leadName: p.leadName, campaignName: p.campaignName, subject: p.subject, reply: p.reply, source: p.source,
+      workspaceId, leadEmail: p.leadEmail, leadName: p.leadName, campaignName: p.campaignName, subject: p.subject, reply: p.reply, source: p.source, campaignId: p.campaignId || null,
     });
 
     const ws = await db.query(`SELECT name FROM workspaces WHERE id = $1`, [workspaceId]);
