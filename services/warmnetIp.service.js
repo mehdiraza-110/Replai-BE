@@ -55,7 +55,11 @@ async function checkSpamhaus(rev) {
   }
 }
 
+// A private address is never on a blocklist, so looking it up would always say "clean". Report it as not checked.
+const PRIVATE_RE = /^(?:10\.|127\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)/;
+
 async function checkIp(ip) {
+  if (PRIVATE_RE.test(ip)) return { listings: [], unchecked: BLOCKLISTS.map((b) => b.name).concat("Spamhaus ZEN"), clean: true };
   const rev = reverse(ip);
   const [spamhaus, ...others] = await Promise.all([checkSpamhaus(rev), ...BLOCKLISTS.map((b) => lookup(publicResolver, `${rev}.${b.zone}`))]);
   const listings = [];
@@ -73,6 +77,7 @@ const iso = (v) => (v ? new Date(v).toISOString() : null);
 const mapIp = (r) => ({
   id: r.id,
   ip: r.ip,
+  publicIp: r.public_ip || null,
   hostname: r.hostname,
   poolName: r.pool_name,
   notes: r.notes,
@@ -121,7 +126,7 @@ class WarmnetIpService {
   }
 
   async check(id) {
-    const { rows } = await db.query(`SELECT ip FROM warmnet_ips WHERE id = $1`, [id]);
+    const { rows } = await db.query(`SELECT COALESCE(public_ip, ip::text) AS ip FROM warmnet_ips WHERE id = $1`, [id]);
     if (!rows[0]) throw new WorkspaceError("That IP could not be found.", 404);
     const result = await checkIp(rows[0].ip);
     await db.query(

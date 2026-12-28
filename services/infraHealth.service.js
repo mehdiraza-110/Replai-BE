@@ -44,7 +44,7 @@ async function check({ ips: given } = {}) {
   items.push(a.ok ? (mxIps.length ? item("mx-host", `${c.mxHost} resolves`, "ok", mxIps.join(", ")) : item("mx-host", `${c.mxHost} resolves`, "bad", "No address record. Every domain's mail would stop arriving.")) : item("mx-host", `${c.mxHost} resolves`, "warn", `DNS didn't answer (${a.error}). Check again shortly.`));
 
   // 2. every sending IP: reverse DNS must point to a name that resolves back to the same IP
-  const rows = given || (await db.query(`SELECT ip, hostname, clean, listings FROM warmnet_ips ORDER BY id`)).rows;
+  const rows = given || (await db.query(`SELECT COALESCE(public_ip, ip::text) AS ip, hostname, clean, listings FROM warmnet_ips ORDER BY id`)).rows;
   const ips = [...new Map([...rows.map((r) => [r.ip, r]), ...mxIps.map((ip) => [ip, { ip, hostname: c.mxHost, clean: null, listings: [] }])]).values()];
   const ptrProblems = [];
   const listed = [];
