@@ -18,6 +18,34 @@ const rank = { ok: 0, warn: 1, bad: 2 };
 /** The registrable part of a hostname (example.com from mta.example.com). Good enough for .com, .net, .org and similar. */
 const registrable = (host) => String(host).toLowerCase().split(".").slice(-2).join(".");
 
+// Receivers give up (and fail SPF) after 10 DNS lookups, so a longer chain of includes is a fault in itself.
+const MAX_SPF_INCLUDES = 10;
+
+/** Every ip4 address a record authorises, its includes and redirect followed. */
+async function spfAddresses(host) {
+  const out = { found: false, ips: new Set(), unanswered: [], broken: [] };
+  const seen = new Set();
+  const queue = [host];
+  while (queue.length) {
+    const name = queue.shift().toLowerCase().replace(/\.$/, "");
+    if (seen.has(name)) continue;
+    if (seen.size > MAX_SPF_INCLUDES) { out.broken.push(`more than ${MAX_SPF_INCLUDES} includes`); break; }
+    seen.add(name);
+    const res = await safe(() => transport.resolveTxt(name));
+    if (!res.ok) { out.unanswered.push(`${name} (${res.error})`); continue; }
+    const text = (res.value || []).map((p) => p.join("")).find((t) => /^v=spf1(\s|$)/i.test(t));
+    if (!text) { if (name !== host.toLowerCase()) out.broken.push(`${name} has no SPF record`); continue; }
+    out.found = true;
+    for (const term of text.trim().split(/\s+/)) {
+      const ip = /^\+?ip4:([\d.]+)(?:\/32)?$/i.exec(term);
+      const next = /^(?:\+?include:|redirect=)(\S+)$/i.exec(term);
+      if (ip) out.ips.add(ip[1]);
+      if (next) queue.push(next[1]);
+    }
+  }
+  return out;
+}
+
 async function domainExpiry(domain) {
   if (!/\.(com|net)$/.test(domain)) return null; // only the registries that answer RDAP without a key
   try {
@@ -59,14 +87,14 @@ async function check({ ips: given } = {}) {
   items.push(item("reverse-dns", "Reverse DNS on every sending IP", ptrProblems.length ? "bad" : "ok", ptrProblems.length ? ptrProblems.join("; ") : `${ips.length} IP${ips.length === 1 ? "" : "s"} checked, all match`));
   items.push(item("blocklists", "Sending IPs on spam blocklists", listed.length ? "bad" : "ok", listed.length ? listed.join("; ") : "None listed at the last check"));
 
-  // 3. the SPF include must list every sending IP, or mail from that IP fails SPF
-  const spf = await safe(() => transport.resolveTxt(c.spfInclude));
-  if (!spf.ok) items.push(item("spf-include", `${c.spfInclude} lists every IP`, "warn", `DNS didn't answer (${spf.error}). Check again shortly.`));
-  else {
-    const text = (spf.value || []).map((p) => p.join("")).find((t) => /^v=spf1/i.test(t)) || "";
-    const missing = ips.map((r) => r.ip).filter((ip) => !text.includes(`ip4:${ip}`));
-    items.push(item("spf-include", `${c.spfInclude} lists every IP`, !text ? "bad" : missing.length ? "bad" : "ok", !text ? "No SPF record there. Mail from every domain fails SPF." : missing.length ? `Missing: ${missing.join(", ")}. Mail sent from those IPs fails SPF.` : `${ips.length} IP${ips.length === 1 ? "" : "s"} listed`));
-  }
+  // 3. the SPF include must authorise every sending IP, or mail from that IP fails SPF
+  const spf = await spfAddresses(c.spfInclude);
+  const label = `${c.spfInclude} lists every IP`;
+  const missing = ips.map((r) => r.ip).filter((ip) => !spf.ips.has(ip));
+  if (spf.unanswered.length && (missing.length || !spf.found)) items.push(item("spf-include", label, "warn", `DNS didn't answer for ${spf.unanswered.join(", ")}. Check again shortly.`));
+  else if (!spf.found) items.push(item("spf-include", label, "bad", "No SPF record there. Mail from every domain fails SPF."));
+  else if (missing.length || spf.broken.length) items.push(item("spf-include", label, "bad", [missing.length ? `Missing: ${missing.join(", ")}. Mail sent from those IPs fails SPF.` : "", spf.broken.length ? `Broken include: ${spf.broken.join(", ")}.` : ""].filter(Boolean).join(" ")));
+  else items.push(item("spf-include", label, "ok", `${ips.length} IP${ips.length === 1 ? "" : "s"} listed`));
 
   // 4. the return-path host the bounce addresses point at must exist
   const rp = await safe(async () => { const t = await transport.resolveTxt(c.returnPathHost).catch(() => null); const a4 = await transport.resolve4(c.returnPathHost).catch(() => null); return t || a4; });

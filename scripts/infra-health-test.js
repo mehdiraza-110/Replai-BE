@@ -39,6 +39,14 @@ const by = (r, k) => r.items.find((i) => i.key === k);
     fresh(); zone.txt["spf.postal.kovalr.com"] = [["v=spf1 ip4:" + MXIP + " ip4:" + IP1 + " ~all"]]; install(); const r = await infra.check({ ips: rows });
     assert.equal(by(r, "spf-include").status, "bad"); assert.match(by(r, "spf-include").detail, new RegExp(IP2)); assert.equal(r.status, "bad");
   });
+  await check("IPs listed only in a nested include count; a missing, unanswered or look-alike one does not", async () => {
+    const top = () => { zone.txt["spf.postal.kovalr.com"] = [["v=spf1 ip4:" + MXIP + " include:spf2.test ~all"]]; zone.txt["spf2.test"] = [["v=spf1 ip4:" + IP1 + " include:spf3.te", "st ~all"]]; zone.txt["spf3.test"] = [["v=spf1 ip4:" + IP2 + " include:spf.postal.kovalr.com ~all"]]; };
+    const spf = async () => by(await infra.check({ ips: rows }), "spf-include");
+    fresh(); top(); install(); assert.equal((await spf()).status, "ok");
+    fresh(); top(); delete zone.txt["spf3.test"]; install(); let r = await spf(); assert.equal(r.status, "bad"); assert.match(r.detail, /spf3\.test has no SPF record/);
+    fresh(); top(); zone.failTxt = "spf3.test"; install(); assert.equal((await spf()).status, "warn");
+    fresh(); top(); zone.txt["spf3.test"] = [["v=spf1 ip4:" + IP2 + "0 ~all"]]; install(); r = await spf(); assert.equal(r.status, "bad"); assert.match(r.detail, new RegExp(IP2));
+  });
   await check("no SPF record at all, or no address for the mail host, or no return-path record: each bad", async () => {
     fresh(); delete zone.txt["spf.postal.kovalr.com"]; install(); assert.equal(by(await infra.check({ ips: rows }), "spf-include").status, "bad");
     fresh(); delete zone.a["mta.kovalr.com"]; install(); assert.equal(by(await infra.check({ ips: rows }), "mx-host").status, "bad");
@@ -54,6 +62,7 @@ const by = (r, k) => r.items.find((i) => i.key === k);
     fresh(); install(fetchStub(60, 100)); let r = await infra.check({ ips: rows }); assert.equal(by(r, "domain-expiry").status, "warn"); assert.match(by(r, "domain-expiry").detail, /young domain/);
     install(fetchStub(10)); r = await infra.check({ ips: rows }); assert.equal(by(r, "domain-expiry").status, "bad"); assert.equal(r.status, "bad");
   });
+  
   await check("an unreadable registry answer is a warning to check by hand, not a failure", async () => {
     fresh(); install(async () => { throw new Error("offline"); }); const r = await infra.check({ ips: rows }); assert.equal(by(r, "domain-expiry").status, "warn"); assert.equal(r.status, "warn");
   });
