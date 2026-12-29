@@ -4,6 +4,7 @@ const db = require("../../config/db.config");
 const client = require("./closeVybe.client");
 const { encryptSecret, decryptSecret } = require("../../utils/secretBox.util");
 const { normalizePhone } = require("../sms.service");
+const { refreshCampaignStatus } = require("../channelStatus");
 
 const LEAD_BATCH = 1000;
 const FIRST_LAUNCH_MAX = 2000; // CloseVybe's limit on one campaign create
@@ -191,17 +192,9 @@ async function withCampaignLock(campaignId, fn) {
   }
 }
 
-/** Keeps a call-only campaign's `status` in step with its calls, since lists show that column. */
 async function setCallState(campaignId, callStatus, error = null) {
-  await db.query(
-    `UPDATE campaigns SET call_status = $2::varchar, call_error = $3, updated_at = NOW(),
-       status = CASE WHEN email_enabled THEN status
-                     WHEN $2::varchar IN ('live', 'scheduled') THEN 'Active'
-                     WHEN $2::varchar IN ('completed', 'stopped') THEN 'Completed'
-                     ELSE 'Paused' END
-     WHERE id = $1`,
-    [campaignId, callStatus, error ? String(error).slice(0, 500) : null]
-  );
+  await db.query(`UPDATE campaigns SET call_status = $2, call_error = $3, updated_at = NOW() WHERE id = $1`, [campaignId, callStatus, error ? String(error).slice(0, 500) : null]);
+  await refreshCampaignStatus(campaignId);
 }
 
 // ---- leads ----
@@ -309,11 +302,10 @@ async function tryDispatch(campaignId, workspaceId) {
     return null;
   } catch (error) {
     await db.query(
-      `UPDATE campaigns SET call_error = $2, call_status = CASE WHEN call_campaign_id IS NULL THEN 'error' ELSE call_status END,
-         status = CASE WHEN NOT email_enabled AND call_campaign_id IS NULL THEN 'Paused' ELSE status END
-       WHERE id = $1`,
+      `UPDATE campaigns SET call_error = $2, call_status = CASE WHEN call_campaign_id IS NULL THEN 'error' ELSE call_status END WHERE id = $1`,
       [campaignId, error.message.slice(0, 500)]
     );
+    await refreshCampaignStatus(campaignId);
     return error.message;
   }
 }

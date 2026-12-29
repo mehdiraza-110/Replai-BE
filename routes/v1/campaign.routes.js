@@ -7,6 +7,7 @@ const CAMPAIGN_LEAD_FILE_MAX_MB = 25;
 
 const calling = require("../../services/calling/calling.service");
 const { handle } = require("./calling.routes");
+const linkedin = require("../../services/linkedin/linkedin.service");
 
 const router = express.Router();
 
@@ -30,6 +31,9 @@ router.get("/:id/calls/summary", handle((req) => calling.summary(req.params.id, 
 router.post("/:id/calls/actions", handle((req) => calling.act(req.params.id, req.workspaceId, req.body?.action), "Unable to update calls"));
 router.get("/:id/calls/:leadId", handle((req) => calling.callDetail(req.params.id, req.workspaceId, req.params.leadId), "Unable to load the call"));
 router.get("/:id/calls/:leadId/recording", handle((req) => calling.recording(req.params.id, req.workspaceId, req.params.leadId), "Unable to load the recording"));
+router.get("/:id/linkedin", handle((req) => linkedin.summary(req.params.id, req.workspaceId), "Unable to load LinkedIn"));
+router.get("/:id/linkedin/leads", handle((req) => linkedin.listLeads(req.params.id, req.workspaceId, req.query), "Unable to load LinkedIn leads"));
+router.post("/:id/linkedin/actions", handle((req) => linkedin.act(req.params.id, req.workspaceId, req.body?.action), "Unable to update LinkedIn"));
 router.get("/:id", campaignController.getCampaign);
 router.patch("/:id", campaignController.updateCampaign);
 

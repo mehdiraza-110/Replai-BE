@@ -84,6 +84,15 @@ router.post('/calling/webhook/:key', async (req, res) => {
   res.status(ok ? 200 : 401).json({ success: ok });
 });
 router.use('/calling', TenantGuard, coldMailer, require('./calling.routes').router);
+// Unipile's events (sign-ins, replies, accepted invitations), checked by signature.
+router.post('/linkedin/webhook', async (req, res) => {
+  const engine = require('../../services/linkedin/engine');
+  if (!engine.verifySignature(req.rawBody, req.get('unipile-signature'))) return res.status(401).json({ success: false });
+  // Answered at once: Unipile gives up after 5 seconds.
+  res.status(200).json({ success: true });
+  engine.handleEvent(req.body).catch((error) => console.error('LinkedIn webhook failed:', error.message));
+});
+router.use('/linkedin', TenantGuard, coldMailer, require('./linkedin.routes'));
 router.use('/lead-library', TenantGuard, coldMailer, leadLibraryRoutes);
 router.use('/suppressions', TenantGuard, coldMailer, suppressionRoutes);
 router.use('/mailer-inbox', TenantGuard, coldMailer, inboxRoutes);

@@ -487,3 +487,4 @@ module.exports.buildRawMimeMessage = buildRawMimeMessage;
 module.exports.threadIdFor = threadIdFor;
 module.exports.ipDailyCap = ipDailyCap;
 module.exports.mailboxDomain = mailboxDomain;
+module.exports.isWithinSendingWindow = isWithinSendingWindow;

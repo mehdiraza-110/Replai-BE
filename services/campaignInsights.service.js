@@ -58,7 +58,7 @@ class CampaignInsightsService {
         FROM th GROUP BY campaign_id
       ),
       rows AS (
-        SELECT c.id, c.name, c.status, c.sent_total, c.reply_count, c.started_at, c.created_at, c.email_enabled, c.call_enabled, c.call_status,
+        SELECT c.id, c.name, c.status, c.sent_total, c.reply_count, c.started_at, c.created_at, c.email_enabled, c.call_enabled, c.call_status, c.linkedin_enabled, c.linkedin_status,
           COALESCE(per.positive, 0) AS positive, COALESCE(per.booked, 0) AS booked,
           (SELECT COUNT(*)::int FROM campaign_leads cl WHERE cl.campaign_id = c.id AND cl.workspace_id = c.workspace_id) AS leads_uploaded,
           (SELECT COUNT(*)::int FROM campaign_leads cl WHERE cl.campaign_id = c.id AND cl.workspace_id = c.workspace_id AND cl.status = 'Bounced') AS bounced,
@@ -90,6 +90,8 @@ class CampaignInsightsService {
         emailEnabled: row.email_enabled,
         callEnabled: row.call_enabled,
         callStatus: row.call_status,
+        linkedinEnabled: row.linkedin_enabled,
+        linkedinStatus: row.linkedin_status,
         leadsContacted: row.sent_total,
         replies: row.reply_count,
         replyRate: pct(row.reply_count, row.sent_total),

@@ -3,6 +3,8 @@ const { parseLeadsFile } = require("./leadFileParser");
 const suppressionService = require("./suppression.service");
 const leadLibraryService = require("./leadLibrary.service");
 const calling = require("./calling/calling.service");
+const linkedin = require("./linkedin/linkedin.service");
+const { refreshCampaignStatus } = require("./channelStatus");
 
 const { withOptOutFooter, stripOptOutFooter } = require("../utils/optOutFooter.util");
 
@@ -41,7 +43,7 @@ class CampaignService {
     const [itemsResult, totalResult] = await Promise.all([
       db.query(
         `SELECT
-           c.id, c.name, c.status, c.started_at, c.sent_today, c.sent_total, c.reply_count, c.email_enabled, c.call_enabled, c.call_status,
+           c.id, c.name, c.status, c.started_at, c.sent_today, c.sent_total, c.reply_count, c.email_enabled, c.call_enabled, c.call_status, c.linkedin_enabled, c.linkedin_status,
            CASE WHEN c.mailbox_mode = 'all' THEN (SELECT COUNT(*)::int FROM mailboxes WHERE is_deleted = FALSE AND workspace_id = c.workspace_id)
                 ELSE COALESCE(array_length(c.mailbox_ids, 1), 0) END AS mailbox_count,
            CASE WHEN c.sent_total > 0 THEN ROUND((c.reply_count::numeric / c.sent_total) * 100, 1) ELSE 0 END AS reply_rate,
@@ -126,6 +128,7 @@ class CampaignService {
     workspaceId,
     channels,
     call,
+    linkedin: linkedinInput,
   }) {
     const trimmedName = String(name || "").trim();
     if (!trimmedName) {
@@ -134,10 +137,16 @@ class CampaignService {
     // Callers that send no `channels` get an email campaign, as before.
     const emailEnabled = channels?.email !== false;
     const callEnabled = channels?.call === true;
-    if (!emailEnabled && !callEnabled) {
-      throw Object.assign(new Error("Choose email, calls, or both"), { statusCode: 400 });
+    const linkedinEnabled = channels?.linkedin === true;
+    if (!emailEnabled && !callEnabled && !linkedinEnabled) {
+      throw Object.assign(new Error("Choose at least one channel: email, calls or LinkedIn"), { statusCode: 400 });
     }
     const callSettings = callEnabled ? calling.parseCallSettings(call) : null;
+    const linkedinSettings = linkedinEnabled ? linkedin.parseSettings(linkedinInput) : null;
+    // LinkedIn can find its own people; then a campaign with no other channel needs no uploaded leads.
+    const leadsOptional = !emailEnabled && !callEnabled && Boolean(linkedinSettings?.search);
+    // Campaigns run from the creator's own LinkedIn account.
+    const linkedinAccount = linkedinEnabled ? await linkedin.requireAccount(workspaceId, createdBy) : null;
     const trimmedSubject = emailEnabled ? String(subject || "").trim() : "";
     if (emailEnabled && !trimmedSubject) {
       throw Object.assign(new Error("Subject line is required"), { statusCode: 400 });
@@ -159,7 +168,7 @@ class CampaignService {
     const libraryListIds = Array.isArray(leadSource?.listIds) ? leadSource.listIds : [];
     const libraryContacts = leadSource?.contacts || null;
     const hasLibrarySource = libraryListIds.length > 0 || Boolean(libraryContacts && ((Array.isArray(libraryContacts.ids) && libraryContacts.ids.length) || libraryContacts.filter));
-    if (normalizedLeads.length === 0 && !hasLibrarySource) {
+    if (normalizedLeads.length === 0 && !hasLibrarySource && !leadsOptional) {
       throw Object.assign(new Error("At least one lead email is required"), { statusCode: 400 });
     }
 
@@ -206,8 +215,9 @@ class CampaignService {
            name, objective, subject, body, mailbox_mode, mailbox_ids, daily_limit_override,
            sending_days, window_start, window_end, timezone, ai_agent_id, human_review_required,
            status, started_at, created_by, workspace_id, updated_at,
-           email_enabled, call_enabled, call_agent_id, call_schedule, call_status
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$16,NOW(),$14,$15,NOW(),$17,$18,$19,$20,$21)
+           email_enabled, call_enabled, call_agent_id, call_schedule, call_status,
+           linkedin_enabled, linkedin_account_id, linkedin_settings, linkedin_status
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$16,NOW(),$14,$15,NOW(),$17,$18,$19,$20,$21,$22,$23,$24,$25)
          RETURNING id, workspace_id, name, status, started_at, sent_today, sent_total, reply_count, bounce_count, mailbox_mode, mailbox_ids`,
         [
           trimmedName,
@@ -232,6 +242,10 @@ class CampaignService {
           callSettings?.agentId || null,
           callSettings ? JSON.stringify(callSettings.schedule) : null,
           callEnabled ? "pending" : null,
+          linkedinEnabled,
+          linkedinAccount?.id || null,
+          linkedinSettings ? JSON.stringify(linkedinSettings) : null,
+          linkedinEnabled ? (launch === false ? "pending" : "live") : null,
         ]
       );
       const campaign = rows[0];
@@ -267,7 +281,7 @@ class CampaignService {
       }
 
       const queuedLeads = (await client.query(`SELECT COUNT(*)::int AS count FROM campaign_leads WHERE campaign_id = $1`, [campaign.id])).rows[0].count;
-      if (queuedLeads === 0) {
+      if (queuedLeads === 0 && !leadsOptional) {
         throw Object.assign(new Error("All provided leads are on the suppression list (unsubscribed, complained, or bounced), or the selected lists are empty"), { statusCode: 400 });
       }
 
@@ -298,6 +312,8 @@ class CampaignService {
       // After the commit: a calling problem leaves a saved campaign with `callError`, to retry from its Calls tab.
       const callError = callEnabled && launch !== false ? await calling.tryDispatch(campaign.id, campaign.workspace_id) : null;
 
+      if (linkedinEnabled) await refreshCampaignStatus(campaign.id);
+
       const mailboxCount = mode === "all"
         ? (await db.query(`SELECT COUNT(*)::int AS count FROM mailboxes WHERE is_deleted = FALSE AND workspace_id = $1`, [campaign.workspace_id])).rows[0].count
         : parsedMailboxIds.length;
@@ -322,6 +338,7 @@ class CampaignService {
         emailEnabled,
         callEnabled,
         callError,
+        linkedinEnabled,
         suppressedCount,
         savedToList,
       };
@@ -353,6 +370,8 @@ class CampaignService {
       emailEnabled: campaign.email_enabled,
       callEnabled: campaign.call_enabled,
       callStatus: campaign.call_status,
+      linkedinEnabled: campaign.linkedin_enabled,
+      linkedinStatus: campaign.linkedin_status,
       subject: campaign.subject,
       body: stripOptOutFooter(campaign.body),
       followUps: followUps.rows.map((row) => ({ delayDays: row.delay_days, body: stripOptOutFooter(row.body) })),
@@ -420,9 +439,14 @@ class CampaignService {
       if (!["Active", "Paused"].includes(changes.status)) throw bad("Status must be Active or Paused");
       if (campaign.email_enabled) set("status", changes.status);
       else {
-        // A call-only campaign's status is its calls'.
-        const action = changes.status === "Paused" ? "pause" : campaign.call_campaign_id ? "resume" : "start";
-        await calling.act(campaign.id, workspaceId, action);
+        // Without email, pausing or resuming the campaign means doing it to every other channel.
+        const pause = changes.status === "Paused";
+        if (campaign.call_enabled && (pause ? campaign.call_status === "live" : ["pending", "error", "paused"].includes(campaign.call_status))) {
+          await calling.act(campaign.id, workspaceId, pause ? "pause" : campaign.call_campaign_id ? "resume" : "start");
+        }
+        if (campaign.linkedin_enabled && (pause ? campaign.linkedin_status === "live" : ["pending", "paused"].includes(campaign.linkedin_status))) {
+          await linkedin.act(campaign.id, workspaceId, pause ? "pause" : campaign.linkedin_status === "pending" ? "start" : "resume");
+        }
       }
     }
     if (has("mailboxMode") || has("mailboxIds")) {
@@ -681,6 +705,8 @@ function mapCampaignSummaryRow(row) {
     emailEnabled: row.email_enabled !== false,
     callEnabled: row.call_enabled === true,
     callStatus: row.call_status || null,
+    linkedinEnabled: row.linkedin_enabled === true,
+    linkedinStatus: row.linkedin_status || null,
     mailboxCount: row.mailbox_count || 0,
     sentToday: row.sent_today || 0,
     sentTotal: row.sent_total || 0,

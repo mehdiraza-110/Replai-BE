@@ -16,8 +16,8 @@ dotenv.config();
 
 app.use(express.json({
     limit: "100mb",
-    // The calling webhook's signature is over the exact bytes received.
-    verify: (req, _res, buf) => { if (req.originalUrl.startsWith("/api/v1/calling/webhook/")) req.rawBody = buf; },
+    // The calling and LinkedIn webhook signatures are over the exact bytes received.
+    verify: (req, _res, buf) => { if (req.originalUrl.startsWith("/api/v1/calling/webhook/") || req.originalUrl.startsWith("/api/v1/linkedin/webhook")) req.rawBody = buf; },
 }));
 app.use(express.urlencoded({ extended: true, limit: "100mb" }));
 
@@ -137,6 +137,12 @@ cron.schedule('30 6 * * *', () => {
 cron.schedule('* * * * *', () => {
     require('./services/calling/calling.service').syncTick()
         .catch((error) => console.error('Call sync tick failed:', error.message));
+});
+
+// LinkedIn campaigns: at most one invitation or message per connected account per tick, with random gaps.
+cron.schedule('*/2 * * * *', () => {
+    require('./services/linkedin/engine').tick()
+        .catch((error) => console.error('LinkedIn tick failed:', error.message));
 });
 
 // AI SDR follow-ups: sends the ones that are due (the prospect still has not answered our last email). Claims each
