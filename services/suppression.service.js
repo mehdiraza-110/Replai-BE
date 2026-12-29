@@ -74,6 +74,12 @@ class SuppressionService {
        RETURNING id, email, reason, source, campaign_id, created_at`,
       [normalized, reason, source, campaignId, resolvedWorkspaceId]
     );
+    // An opt-out stops queued calls too. Not awaited: the unsubscribe must succeed even if calling is down, and the
+    // sync tick repeats it.
+    const calling = require("./calling/calling.service");
+    if (calling.isConfigured()) {
+      calling.applyOptOuts({ workspaceId: resolvedWorkspaceId, email: normalized }).catch((error) => console.error("Call opt-out failed:", error.message));
+    }
     return mapSuppressionRow(rows[0]);
   }
 

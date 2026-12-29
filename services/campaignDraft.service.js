@@ -19,7 +19,7 @@ async function save(workspaceId, userId, { step, data } = {}) {
   if (!data || typeof data !== "object" || Array.isArray(data)) throw bad("Draft data is required");
   const json = JSON.stringify(data);
   if (Buffer.byteLength(json) > MAX_BYTES) throw bad("This draft is too large to save");
-  const s = Math.min(Math.max(Number(step) || 1, 1), 4);
+  const s = Math.min(Math.max(Number(step) || 1, 1), 5);
   const { rows } = await db.query(
     `INSERT INTO campaign_drafts (workspace_id, user_id, step, data) VALUES ($1, $2, $3, $4::jsonb)
      ON CONFLICT (workspace_id, user_id) DO UPDATE SET step = EXCLUDED.step, data = campaign_drafts.data || EXCLUDED.data, updated_at = NOW()

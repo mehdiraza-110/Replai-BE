@@ -5,6 +5,9 @@ const { leadFileUpload } = require("../../config/multer.config");
 // Parsed leads travel back to the server as JSON when the campaign is created, so this cap is lower than the Leads import.
 const CAMPAIGN_LEAD_FILE_MAX_MB = 25;
 
+const calling = require("../../services/calling/calling.service");
+const { handle } = require("./calling.routes");
+
 const router = express.Router();
 
 router.get("/", campaignController.listCampaigns);
@@ -22,6 +25,11 @@ router.delete("/:id", campaignController.deleteCampaign);
 router.get("/:id/leads", campaignController.listCampaignLeads);
 router.post("/:id/leads", campaignController.addCampaignLeads);
 router.post("/:id/leads/remove", campaignController.removeCampaignLeads);
+router.get("/:id/calls", handle((req) => calling.listCalls(req.params.id, req.workspaceId, req.query), "Unable to load calls"));
+router.get("/:id/calls/summary", handle((req) => calling.summary(req.params.id, req.workspaceId), "Unable to load calls"));
+router.post("/:id/calls/actions", handle((req) => calling.act(req.params.id, req.workspaceId, req.body?.action), "Unable to update calls"));
+router.get("/:id/calls/:leadId", handle((req) => calling.callDetail(req.params.id, req.workspaceId, req.params.leadId), "Unable to load the call"));
+router.get("/:id/calls/:leadId/recording", handle((req) => calling.recording(req.params.id, req.workspaceId, req.params.leadId), "Unable to load the recording"));
 router.get("/:id", campaignController.getCampaign);
 router.patch("/:id", campaignController.updateCampaign);
 

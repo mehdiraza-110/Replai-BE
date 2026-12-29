@@ -51,7 +51,7 @@ class CampaignSendService {
 
   async processCampaigns() {
     const { rows: campaigns } = await db.query(
-      `SELECT * FROM campaigns WHERE status = 'Active' AND is_deleted = FALSE`
+      `SELECT * FROM campaigns WHERE status = 'Active' AND is_deleted = FALSE AND email_enabled`
     );
 
     const results = [];

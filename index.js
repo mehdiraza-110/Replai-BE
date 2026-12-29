@@ -14,7 +14,11 @@ const imapInboxService = require('./services/imapInbox.service');
 
 dotenv.config();
 
-app.use(express.json({ limit: "100mb" }));
+app.use(express.json({
+    limit: "100mb",
+    // The calling webhook's signature is over the exact bytes received.
+    verify: (req, _res, buf) => { if (req.originalUrl.startsWith("/api/v1/calling/webhook/")) req.rawBody = buf; },
+}));
 app.use(express.urlencoded({ extended: true, limit: "100mb" }));
 
 const corsOptions = {
@@ -127,6 +131,12 @@ cron.schedule('*/4 * * * *', async () => {
 cron.schedule('30 6 * * *', () => {
     require('./services/warmnetIp.service').checkAll()
         .catch((error) => console.error('Warm-up IP blocklist check failed:', error.message));
+});
+
+// Calling: pulls call results from CloseVybe for campaigns with calls running (webhooks can be missed).
+cron.schedule('* * * * *', () => {
+    require('./services/calling/calling.service').syncTick()
+        .catch((error) => console.error('Call sync tick failed:', error.message));
 });
 
 // AI SDR follow-ups: sends the ones that are due (the prospect still has not answered our last email). Claims each

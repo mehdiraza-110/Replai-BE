@@ -76,6 +76,14 @@ router.use('/forwarded-leads', TenantGuard, autoResponder, forwardedLeadRoutes);
 // Cold mailer
 router.use('/warmup', TenantGuard, coldMailer, warmupRoutes);
 router.use('/campaigns', TenantGuard, coldMailer, campaignRoutes);
+// CloseVybe tells us a call finished; checked by HMAC signature, so it needs no session.
+router.post('/calling/webhook/:key', async (req, res) => {
+  const ok = await require('../../services/calling/calling.service')
+    .handleWebhook(req.params.key, req.rawBody, req.get('X-Webhook-Signature'))
+    .catch((error) => { console.error('Calling webhook failed:', error.message); return false; });
+  res.status(ok ? 200 : 401).json({ success: ok });
+});
+router.use('/calling', TenantGuard, coldMailer, require('./calling.routes').router);
 router.use('/lead-library', TenantGuard, coldMailer, leadLibraryRoutes);
 router.use('/suppressions', TenantGuard, coldMailer, suppressionRoutes);
 router.use('/mailer-inbox', TenantGuard, coldMailer, inboxRoutes);

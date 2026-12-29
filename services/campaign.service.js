@@ -2,6 +2,7 @@ const db = require("../config/db.config");
 const { parseLeadsFile } = require("./leadFileParser");
 const suppressionService = require("./suppression.service");
 const leadLibraryService = require("./leadLibrary.service");
+const calling = require("./calling/calling.service");
 
 const { withOptOutFooter, stripOptOutFooter } = require("../utils/optOutFooter.util");
 
@@ -40,7 +41,7 @@ class CampaignService {
     const [itemsResult, totalResult] = await Promise.all([
       db.query(
         `SELECT
-           c.id, c.name, c.status, c.started_at, c.sent_today, c.sent_total, c.reply_count,
+           c.id, c.name, c.status, c.started_at, c.sent_today, c.sent_total, c.reply_count, c.email_enabled, c.call_enabled, c.call_status,
            CASE WHEN c.mailbox_mode = 'all' THEN (SELECT COUNT(*)::int FROM mailboxes WHERE is_deleted = FALSE AND workspace_id = c.workspace_id)
                 ELSE COALESCE(array_length(c.mailbox_ids, 1), 0) END AS mailbox_count,
            CASE WHEN c.sent_total > 0 THEN ROUND((c.reply_count::numeric / c.sent_total) * 100, 1) ELSE 0 END AS reply_rate,
@@ -74,7 +75,7 @@ class CampaignService {
     const notFound = () => Object.assign(new Error("Campaign not found"), { statusCode: 404, code: "CAMPAIGN_NOT_FOUND" });
     if (!Number.isInteger(id) || id <= 0) throw notFound();
     const { rows } = await db.query(
-      `SELECT id, name, is_warmup FROM campaigns WHERE id = $1 AND workspace_id = $2 AND is_deleted = FALSE`,
+      `SELECT id, name, is_warmup, workspace_id, call_campaign_id, call_status FROM campaigns WHERE id = $1 AND workspace_id = $2 AND is_deleted = FALSE`,
       [id, workspaceId]
     );
     const campaign = rows[0];
@@ -82,6 +83,7 @@ class CampaignService {
     if (campaign.is_warmup) {
       throw Object.assign(new Error("The warm-up lane is managed automatically and can't be deleted."), { statusCode: 400, code: "CAMPAIGN_WARMUP_PROTECTED" });
     }
+    await calling.stopForDelete(campaign);
     const { rowCount } = await db.query(
       `UPDATE campaigns SET is_deleted = TRUE, status = 'Paused', updated_at = NOW()
        WHERE id = $1 AND workspace_id = $2 AND is_deleted = FALSE AND is_warmup = FALSE`,
@@ -122,16 +124,25 @@ class CampaignService {
     launch,
     createdBy,
     workspaceId,
+    channels,
+    call,
   }) {
     const trimmedName = String(name || "").trim();
     if (!trimmedName) {
       throw Object.assign(new Error("Campaign name is required"), { statusCode: 400 });
     }
-    const trimmedSubject = String(subject || "").trim();
-    if (!trimmedSubject) {
+    // Callers that send no `channels` get an email campaign, as before.
+    const emailEnabled = channels?.email !== false;
+    const callEnabled = channels?.call === true;
+    if (!emailEnabled && !callEnabled) {
+      throw Object.assign(new Error("Choose email, calls, or both"), { statusCode: 400 });
+    }
+    const callSettings = callEnabled ? calling.parseCallSettings(call) : null;
+    const trimmedSubject = emailEnabled ? String(subject || "").trim() : "";
+    if (emailEnabled && !trimmedSubject) {
       throw Object.assign(new Error("Subject line is required"), { statusCode: 400 });
     }
-    if (!body || !String(body).trim()) {
+    if (emailEnabled && (!body || !String(body).trim())) {
       throw Object.assign(new Error("Email body is required"), { statusCode: 400 });
     }
 
@@ -161,7 +172,7 @@ class CampaignService {
       throw Object.assign(new Error("All provided leads are on the suppression list (unsubscribed, complained, or bounced)"), { statusCode: 400 });
     }
 
-    const mode = mailboxMode === "specific" ? "specific" : "all";
+    const mode = emailEnabled && mailboxMode === "specific" ? "specific" : "all";
     const parsedMailboxIds = mode === "specific"
       ? Array.from(new Set((Array.isArray(mailboxIds) ? mailboxIds : []).map((id) => Number(id)).filter((id) => Number.isFinite(id))))
       : [];
@@ -194,14 +205,15 @@ class CampaignService {
         `INSERT INTO campaigns (
            name, objective, subject, body, mailbox_mode, mailbox_ids, daily_limit_override,
            sending_days, window_start, window_end, timezone, ai_agent_id, human_review_required,
-           status, started_at, created_by, workspace_id, updated_at
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$16,NOW(),$14,$15,NOW())
+           status, started_at, created_by, workspace_id, updated_at,
+           email_enabled, call_enabled, call_agent_id, call_schedule, call_status
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$16,NOW(),$14,$15,NOW(),$17,$18,$19,$20,$21)
          RETURNING id, workspace_id, name, status, started_at, sent_today, sent_total, reply_count, bounce_count, mailbox_mode, mailbox_ids`,
         [
           trimmedName,
           objective || null,
           trimmedSubject,
-          body,
+          emailEnabled ? body : "",
           mode,
           parsedMailboxIds,
           Number.isFinite(Number(dailyLimitOverride)) && Number(dailyLimitOverride) > 0 ? Math.floor(Number(dailyLimitOverride)) : null,
@@ -215,6 +227,11 @@ class CampaignService {
           workspaceId,
           // `launch: false` creates the campaign paused, so it can be reviewed before anything is sent.
           launch === false ? "Paused" : "Active",
+          emailEnabled,
+          callEnabled,
+          callSettings?.agentId || null,
+          callSettings ? JSON.stringify(callSettings.schedule) : null,
+          callEnabled ? "pending" : null,
         ]
       );
       const campaign = rows[0];
@@ -265,7 +282,7 @@ class CampaignService {
         });
       }
 
-      const followUpList = Array.isArray(followUps) ? followUps : [];
+      const followUpList = emailEnabled && Array.isArray(followUps) ? followUps : [];
       for (let index = 0; index < followUpList.length; index += 1) {
         const followUp = followUpList[index];
         if (!followUp?.body || !String(followUp.body).trim()) continue;
@@ -277,6 +294,9 @@ class CampaignService {
       }
 
       await client.query("COMMIT");
+
+      // After the commit: a calling problem leaves a saved campaign with `callError`, to retry from its Calls tab.
+      const callError = callEnabled && launch !== false ? await calling.tryDispatch(campaign.id, campaign.workspace_id) : null;
 
       const mailboxCount = mode === "all"
         ? (await db.query(`SELECT COUNT(*)::int AS count FROM mailboxes WHERE is_deleted = FALSE AND workspace_id = $1`, [campaign.workspace_id])).rows[0].count
@@ -299,11 +319,14 @@ class CampaignService {
           contacted_count: 0,
           followup_count: followupCount,
         }),
+        emailEnabled,
+        callEnabled,
+        callError,
         suppressedCount,
         savedToList,
       };
     } catch (error) {
-      await client.query("ROLLBACK");
+      await client.query("ROLLBACK").catch(() => {});
       throw error;
     } finally {
       client.release();
@@ -327,6 +350,9 @@ class CampaignService {
       name: campaign.name,
       objective: campaign.objective || "",
       status: campaign.status,
+      emailEnabled: campaign.email_enabled,
+      callEnabled: campaign.call_enabled,
+      callStatus: campaign.call_status,
       subject: campaign.subject,
       body: stripOptOutFooter(campaign.body),
       followUps: followUps.rows.map((row) => ({ delayDays: row.delay_days, body: stripOptOutFooter(row.body) })),
@@ -392,7 +418,12 @@ class CampaignService {
     }
     if (has("status")) {
       if (!["Active", "Paused"].includes(changes.status)) throw bad("Status must be Active or Paused");
-      set("status", changes.status);
+      if (campaign.email_enabled) set("status", changes.status);
+      else {
+        // A call-only campaign's status is its calls'.
+        const action = changes.status === "Paused" ? "pause" : campaign.call_campaign_id ? "resume" : "start";
+        await calling.act(campaign.id, workspaceId, action);
+      }
     }
     if (has("mailboxMode") || has("mailboxIds")) {
       const mode = (has("mailboxMode") ? changes.mailboxMode : campaign.mailbox_mode) === "specific" ? "specific" : "all";
@@ -541,7 +572,11 @@ class CampaignService {
       }
       await client.query(`UPDATE campaigns SET updated_at = NOW() WHERE id = $1`, [campaign.id]);
       await client.query("COMMIT");
-      return { added, suppressed: suppressed.size };
+      // Queue the new people on calls already launched. Before the first launch they are picked up by it.
+      const callError = campaign.call_enabled && campaign.call_campaign_id && campaign.call_status !== "stopped"
+        ? await calling.tryDispatch(campaign.id, workspaceId)
+        : null;
+      return { added, suppressed: suppressed.size, ...(callError ? { callError } : {}) };
     } catch (error) {
       await client.query("ROLLBACK").catch(() => {});
       throw error;
@@ -575,6 +610,12 @@ class CampaignService {
       }
     } else {
       throw Object.assign(new Error("Select at least one lead to remove"), { statusCode: 400, code: "CAMPAIGN_LEADS_REQUIRED" });
+    }
+    if (campaign.call_enabled) {
+      // A lead who has already been called is part of the campaign's history, like one already emailed.
+      conditions.push(`NOT EXISTS (SELECT 1 FROM campaign_calls cc WHERE cc.campaign_lead_id = campaign_leads.id AND (cc.attempts > 0 OR cc.status = 'calling'))`);
+      const doomed = await db.query(`SELECT id FROM campaign_leads WHERE ${conditions.join(" AND ")}`, params);
+      await calling.removeLeads(campaign, doomed.rows.map((r) => r.id));
     }
     const { rowCount } = await db.query(`DELETE FROM campaign_leads WHERE ${conditions.join(" AND ")}`, params);
     return { removed: rowCount };
@@ -637,6 +678,9 @@ function mapCampaignSummaryRow(row) {
     id: row.id,
     name: row.name,
     status: row.status,
+    emailEnabled: row.email_enabled !== false,
+    callEnabled: row.call_enabled === true,
+    callStatus: row.call_status || null,
     mailboxCount: row.mailbox_count || 0,
     sentToday: row.sent_today || 0,
     sentTotal: row.sent_total || 0,
