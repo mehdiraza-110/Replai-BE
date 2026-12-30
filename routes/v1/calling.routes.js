@@ -22,6 +22,8 @@ const admins = (req, res, next) =>
 router.get("/status", handle((req) => calling.status(req.workspaceId), "Unable to load calling"));
 router.post("/phones", admins, handle((req) => calling.addPhone(req.workspaceId, req.body || {}), "Unable to add the number"));
 router.delete("/phones/:id", admins, handle((req) => calling.removePhone(req.workspaceId, req.params.id), "Unable to remove the number"));
+router.get("/overview", handle((req) => calling.overview(req.workspaceId), "Unable to load calling"));
+router.put("/campaigns/:id", handle((req) => calling.saveCampaignCalling(req.params.id, req.workspaceId, req.body || {}), "Unable to save the calls"));
 router.get("/agents", handle((req) => calling.listAgents(req.workspaceId), "Unable to load agents"));
 router.post("/agents", handle((req) => calling.createAgent(req.workspaceId, req.body || {}), "Unable to create the agent"));
 router.patch("/agents/:id", handle((req) => calling.updateAgent(req.workspaceId, req.params.id, req.body || {}), "Unable to save the agent"));

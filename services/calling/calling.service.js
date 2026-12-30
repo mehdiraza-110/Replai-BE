@@ -139,9 +139,18 @@ async function createAgent(workspaceId, input = {}) {
 async function updateAgent(workspaceId, agentId, input = {}) {
   const id = Number(agentId);
   if (!Number.isInteger(id) || id <= 0) throw bad("Agent not found.", 404);
-  const { openingMessage, timezone, ...f } = agentFields(input);
   const current = await call(workspaceId, "GET", `/agents/${id}`);
-  const agent = await call(workspaceId, "PATCH", `/agents/${id}`, { ...f, settings: { ...DEFAULT_SETTINGS, ...current.settings, opening_message: openingMessage } });
+  // Agents made in CloseVybe can lack an industry, and may not be in English: only send what was filled in.
+  const name = String(input.name || "").trim();
+  const prompt = String(input.prompt || "").trim();
+  if (!name) throw bad("Enter the agent's name.");
+  if (prompt.length < 20) throw bad("Write at least 20 characters for the call instructions.");
+  const optional = { company_name: input.companyName, industry: input.industry, language: input.language };
+  const changes = { name: name.slice(0, 200), prompt: prompt.slice(0, 20000) };
+  for (const [key, value] of Object.entries(optional)) if (String(value || "").trim()) changes[key] = String(value).trim().slice(0, key === "language" ? 40 : 200);
+  const agent = await call(workspaceId, "PATCH", `/agents/${id}`, {
+    ...changes, settings: { ...DEFAULT_SETTINGS, ...current.settings, opening_message: String(input.openingMessage || "").trim().slice(0, 300) },
+  });
   return mapAgent(agent);
 }
 
@@ -440,6 +449,75 @@ async function handleWebhook(webhookKey, rawBody, signature) {
   return true;
 }
 
+// ---- the calling page ----
+
+/** Call totals and every campaign of the workspace with its calling state. Reads only this database. */
+async function overview(workspaceId) {
+  const { rows: campaigns } = await db.query(
+    `SELECT c.id, c.name, c.email_enabled, c.status, c.call_enabled, c.call_status, c.call_error, c.call_agent_id, c.call_schedule,
+       (SELECT COUNT(*)::int FROM campaign_leads cl WHERE cl.campaign_id = c.id) AS leads,
+       (SELECT COUNT(*)::int FROM campaign_leads cl WHERE cl.campaign_id = c.id AND COALESCE(cl.phone, '') <> '') AS leads_with_phone,
+       (SELECT COUNT(*)::int FROM campaign_calls cc WHERE cc.campaign_id = c.id AND cc.status = 'answered') AS answered,
+       (SELECT COUNT(*)::int FROM campaign_calls cc WHERE cc.campaign_id = c.id AND cc.attempts > 0) AS called
+     FROM campaigns c
+     WHERE c.workspace_id = $1 AND c.is_deleted = FALSE AND c.is_warmup = FALSE
+     ORDER BY c.created_at DESC LIMIT 200`,
+    [workspaceId]
+  );
+  const { rows } = await db.query(
+    `SELECT COALESCE(SUM(cc.attempts), 0)::int AS calls,
+       COUNT(*) FILTER (WHERE cc.attempts > 0)::int AS reached,
+       COUNT(*) FILTER (WHERE cc.status = 'answered')::int AS answered,
+       COUNT(*) FILTER (WHERE cc.status = 'no_answer')::int AS no_answer,
+       COUNT(*) FILTER (WHERE cc.status IN ('pending', 'queued', 'calling'))::int AS waiting,
+       COALESCE(SUM(cc.duration_seconds), 0)::int AS seconds
+     FROM campaign_calls cc JOIN campaigns c ON c.id = cc.campaign_id
+     WHERE cc.workspace_id = $1 AND c.is_deleted = FALSE`,
+    [workspaceId]
+  );
+  const t = rows[0];
+  return {
+    totals: { calls: t.calls, leadsCalled: t.reached, answered: t.answered, noAnswer: t.no_answer, waiting: t.waiting, seconds: t.seconds },
+    campaigns: campaigns.map((c) => ({
+      id: c.id, name: c.name, email: c.email_enabled, status: c.status,
+      callEnabled: c.call_enabled, callStatus: c.call_status, callError: c.call_error, agentId: c.call_agent_id, schedule: c.call_schedule,
+      leads: c.leads, leadsWithPhone: c.leads_with_phone, called: c.called, answered: c.answered,
+    })),
+  };
+}
+
+/** Chooses the agent and hours for a campaign's calls, turning calls on for a campaign that had none. */
+async function saveCampaignCalling(campaignId, workspaceId, input = {}) {
+  const { agentId, schedule } = parseCallSettings(input);
+  const id = Number(campaignId);
+  const campaign = Number.isInteger(id) && id > 0
+    ? (await db.query(`SELECT * FROM campaigns WHERE id = $1 AND workspace_id = $2 AND is_deleted = FALSE AND is_warmup = FALSE`, [id, workspaceId])).rows[0]
+    : null;
+  if (!campaign) throw bad("Campaign not found.", 404);
+  if (campaign.call_status === "stopped") throw bad("Calls for this campaign were stopped and cannot be restarted.");
+  if (!(await listAgents(workspaceId)).some((a) => a.id === agentId)) throw bad("That agent cannot be used for calls.");
+
+  if (campaign.call_campaign_id) {
+    await withCampaignLock(campaign.id, async () => {
+      await call(workspaceId, "PATCH", `/partner/campaigns/${campaign.call_campaign_id}`, { agent_id: agentId, schedule });
+      await db.query(`UPDATE campaigns SET call_agent_id = $2, call_schedule = $3, updated_at = NOW() WHERE id = $1`, [campaign.id, agentId, JSON.stringify(schedule)]);
+    });
+    return overview(workspaceId);
+  }
+
+  const { rows: phones } = await db.query(`SELECT phone FROM campaign_leads WHERE campaign_id = $1 AND COALESCE(phone, '') <> ''`, [campaign.id]);
+  if (!phones.some((r) => normalizePhone(r.phone))) throw bad("None of this campaign's leads has a usable phone number.");
+  const { blockedReason } = await status(workspaceId);
+  if (blockedReason) throw bad(blockedReason);
+  await db.query(
+    `UPDATE campaigns SET call_enabled = TRUE, call_agent_id = $2, call_schedule = $3, call_status = 'pending', call_error = NULL, updated_at = NOW() WHERE id = $1`,
+    [campaign.id, agentId, JSON.stringify(schedule)]
+  );
+  const error = await tryDispatch(campaign.id, workspaceId);
+  if (error) throw bad(`Calls could not start: ${error}`, 502);
+  return overview(workspaceId);
+}
+
 // ---- reading ----
 
 async function summary(campaignId, workspaceId) {
@@ -525,7 +603,7 @@ async function recording(campaignId, workspaceId, campaignLeadId) {
 
 module.exports = {
   isConfigured: client.isConfigured,
-  status, addPhone, removePhone, listAgents, createAgent, updateAgent,
+  status, addPhone, removePhone, listAgents, createAgent, updateAgent, overview, saveCampaignCalling,
   parseCallSettings, dispatch, tryDispatch, act, stopForDelete, removeLeads,
   sync, syncTick, applyOptOuts, handleWebhook, summary, listCalls, callDetail, recording,
 };
