@@ -45,7 +45,8 @@ async function connect(workspaceId, userId) {
   const state = crypto.randomBytes(24).toString("hex");
   await db.query(`DELETE FROM linkedin_connect_states WHERE created_at < now() - INTERVAL '1 day' OR (workspace_id = $1 AND user_id = $2)`, [workspaceId, userId]);
   await db.query(`INSERT INTO linkedin_connect_states (state, workspace_id, user_id) VALUES ($1, $2, $3)`, [state, workspaceId, userId]);
-  const frontend = String(process.env.APP_FRONTEND_URL || "http://localhost:5173").replace(/\/+$/, "");
+  // The app lives under /app, and APP_FRONTEND_URL may or may not already end with it.
+  const frontend = String(process.env.APP_FRONTEND_URL || "http://localhost:5173").replace(/\/+$/, "").replace(/\/app$/, "");
   const data = await client.request("POST", "/auth/link", {
     body: {
       expires_on: new Date(Date.now() + 30 * 60_000).toISOString(),
